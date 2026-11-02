@@ -7,6 +7,26 @@ const ROWS: u16 = 24;
 const COLS: u16 = 80;
 const SCROLLBACK: usize = 1000;
 
+/// Width reserved on the right of the terminal header for the status hint and
+/// the icon cluster, so the tab strip can be bounded and leave them on the
+/// same line. Measured off a live capture: the shell pill inks 58pt, the four
+/// 20pt buttons plus their spacing about 110pt, and "click to type" 68pt.
+const TERM_HDR_RIGHT_W: f32 = 250.0;
+
+/// Tab label for the n-th shell ever spawned.
+///
+/// The first is bare "powershell"; later ones are numbered from 2, so a
+/// single tab never reads "powershell 1". Numbering counts shells spawned
+/// rather than tabs currently open, so closing and reopening does not reuse
+/// a label that is still on screen.
+fn shell_title(n: usize) -> String {
+    if n <= 1 {
+        "powershell".to_owned()
+    } else {
+        format!("powershell {n}")
+    }
+}
+
 fn vt_color(c: vt100::Color, is_bg: bool) -> eframe::egui::Color32 {
     use eframe::egui::Color32 as C;
     match c {
@@ -105,7 +125,7 @@ fn term_job(screen: &vt100::Screen) -> eframe::egui::text::LayoutJob {
                 text = " ".to_string();
             }
             if row == cur_row && col == cur_col {
-                bg = vt100::Color::Rgb(0x7D, 0xD3, 0xA8);
+                bg = vt100::Color::Rgb(0xBC, 0xDF, 0x9C);
                 fg = vt100::Color::Rgb(0x10, 0x12, 0x17);
                 bold = false;
             }
@@ -139,26 +159,33 @@ fn term_job(screen: &vt100::Screen) -> eframe::egui::text::LayoutJob {
     job
 }
 
-pub struct Terminal {
+/// One shell: its pty, its reader thread, its scrollback and its screen.
+///
+/// Everything the terminal used to hold directly lives here now, so the panel
+/// can hold several at once and switch between them. The methods that touch
+/// the parser or the pty live in the `impl Session` blocks below, split around
+/// `impl Terminal`; that is why there is more than one of each.
+struct Session {
+    /// Tab label. The first shell is just "powershell"; later ones are
+    /// numbered from 2, so a single tab never reads "powershell 1".
+    title: String,
     parser: vt100::Parser,
     rx: Option<Receiver<Vec<u8>>>,
     writer: Option<Box<dyn Write + Send>>,
     _child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     _master: Option<Box<dyn portable_pty::MasterPty + Send>>,
-    pub error: Option<String>,
-    pub running: bool,
-    pub collapsed: bool,
-    pub fullscreen: bool,
-    pub total_bytes: u64,
-    pub total_chunks: u64,
-    key_catcher: String,
+    error: Option<String>,
+    running: bool,
+    total_bytes: u64,
+    total_chunks: u64,
     inq: Vec<u8>,
     started: bool,
 }
 
-impl Terminal {
-    pub fn new() -> Self {
+impl Session {
+    fn new(title: String) -> Self {
         Self {
+            title,
             parser: vt100::Parser::new(ROWS, COLS, SCROLLBACK),
             rx: None,
             writer: None,
@@ -166,23 +193,161 @@ impl Terminal {
             _master: None,
             error: None,
             running: false,
-            collapsed: false,
-            fullscreen: false,
             total_bytes: 0,
             total_chunks: 0,
-            key_catcher: String::new(),
             inq: Vec::new(),
             started: false,
         }
     }
+}
 
-    pub fn ensure_started(&mut self, cwd: &PathBuf) {
-        if self.started {
+pub struct Terminal {
+    sessions: Vec<Session>,
+    /// Index into `sessions`. Meaningless while `sessions` is empty — closing
+    /// the last tab takes the whole section away — so every access goes
+    /// through `session()`/`session_mut()`, which are `Option`.
+    active_tab: usize,
+    pub collapsed: bool,
+    pub fullscreen: bool,
+    /// Click-to-type latch: set when the terminal grid is clicked, cleared
+    /// the moment any real widget (editor, find box, explorer field) owns
+    /// keyboard focus. Keystrokes are forwarded only while `active` holds
+    /// and nothing else is focused, so typing code can never leak into the
+    /// shell and vice versa.
+    pub active: bool,
+    /// Hidden entirely (Ctrl+Tab): no terminal UI at all, the editor takes
+    /// the full column. Distinct from `collapsed` (header strip).
+    pub hidden: bool,
+    /// Terminal height in px, adjusted by dragging the editor/terminal
+    /// divider. Persisted across frames.
+    pub term_h: f32,
+    /// Focus state seen at the end of the last frame; used to tell an
+    /// explicit focus grab (click, Ctrl+F) apart from egui's Tab focus
+    /// theft, which must be handed back so shell completion keeps working.
+    focus_clear: bool,
+    /// One-shot: scroll the tab strip so the active pill is visible.
+    ///
+    /// Set when the active tab changes (a new shell, or a click on another
+    /// pill) and cleared the next frame. Doing it every frame instead would
+    /// pin the strip and stop the user scrolling it by hand.
+    reveal_active_tab: bool,
+}
+
+impl Terminal {
+    pub fn new() -> Self {
+        Self {
+            sessions: vec![Session::new(shell_title(1))],
+            active_tab: 0,
+            collapsed: false,
+            fullscreen: false,
+            active: false,
+            hidden: false,
+            term_h: 280.0,
+            focus_clear: true,
+            reveal_active_tab: false,
+        }
+    }
+
+    /// Title for the next shell: the lowest number not already on screen.
+    ///
+    /// Deliberately not a monotonic counter. That read badly the moment tabs
+    /// were closed: emptying the panel and opening a shell again produced
+    /// "powershell 6", "powershell 7" and so on, a sequence that depends on
+    /// history the user cannot see. Counting the free slot instead keeps the
+    /// labels unique and restarts at "powershell" once the panel is empty.
+    fn next_free_title(&self) -> String {
+        let mut n = 1;
+        loop {
+            let candidate = shell_title(n);
+            if !self.sessions.iter().any(|s| s.title == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Open another shell and switch to it.
+    fn new_tab(&mut self, cwd: &PathBuf) {
+        let mut session = Session::new(self.next_free_title());
+        session.started = true;
+        session.spawn(cwd);
+        self.sessions.push(session);
+        self.active_tab = self.sessions.len() - 1;
+        self.active = true;
+        // A new shell you cannot see is not a new shell.
+        self.collapsed = false;
+        self.reveal_active_tab = true;
+    }
+
+    /// Append a shell without opening a real pty, so the tab bookkeeping can
+    /// be tested hermetically. Everything except the `spawn` call is the same
+    /// as `new_tab`, and the title comes from the same `next_free_title`, so a
+    /// numbering change cannot pass the tests while breaking the app.
+    #[cfg(test)]
+    fn open_stub_tab(&mut self) {
+        self.sessions.push(Session::new(self.next_free_title()));
+        self.active_tab = self.sessions.len() - 1;
+        self.active = true;
+        self.collapsed = false;
+        self.reveal_active_tab = true;
+    }
+
+    /// Close a tab.
+    ///
+    /// The last one may be closed. That empties the panel and takes the whole
+    /// terminal section away (`hidden`); `reveal` brings it back with a fresh
+    /// shell. There is no "a shell must always exist" rule on purpose — the
+    /// terminal is optional, and Ctrl+Tab is how it comes back.
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.sessions.len() {
             return;
         }
-        self.started = true;
-        self.spawn(cwd);
+        self.sessions.remove(index);
+        if self.sessions.is_empty() {
+            self.active_tab = 0;
+            self.active = false;
+            self.hidden = true;
+            return;
+        }
+        self.active_tab = self.active_tab.min(self.sessions.len() - 1);
     }
+
+    /// Bring the panel back with a shell in it.
+    ///
+    /// Closing the last tab takes the section away, so anything that wants a
+    /// terminal — Ctrl+Tab, the status-bar toggle, the Run button — has to be
+    /// able to ask for one rather than assume it exists.
+    pub fn reveal(&mut self, cwd: &PathBuf) {
+        self.hidden = false;
+        self.collapsed = false;
+        if self.sessions.is_empty() {
+            self.new_tab(cwd);
+        }
+    }
+
+    pub fn ensure_started(&mut self, cwd: &PathBuf) {
+        let i = self.active_tab;
+        if let Some(session) = self.sessions.get_mut(i)
+            && !session.started
+        {
+            session.started = true;
+            session.spawn(cwd);
+        }
+    }
+
+    /// Drain every session, not just the visible one.
+    ///
+    /// A background shell still answers prompts and still writes to its pty;
+    /// leaving its channel unread would grow it without bound, and the tab
+    /// would come back to the wrong screen when you switched to it.
+    pub fn poll(&mut self) {
+        for session in &mut self.sessions {
+            session.poll();
+        }
+    }
+}
+
+impl Session {
 
     fn spawn(&mut self, cwd: &PathBuf) {
         let pty_system = native_pty_system();
@@ -253,6 +418,44 @@ impl Terminal {
         }
     }
 
+}
+
+impl Terminal {
+    fn session(&self) -> Option<&Session> {
+        self.sessions.get(self.active_tab)
+    }
+
+    fn session_mut(&mut self) -> Option<&mut Session> {
+        self.sessions.get_mut(self.active_tab)
+    }
+
+    /// Forward bytes to the active shell.
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        if let Some(session) = self.session_mut() {
+            session.send_bytes(bytes);
+        }
+    }
+
+    /// Send a full shell line (used by the editor Run button).
+    ///
+    /// Goes to the active shell: that is the one whose output the user is
+    /// watching, and the one the Run button's result should land in. Spawns a
+    /// shell first if the panel was emptied, so Run always has somewhere to go.
+    pub fn send_line(&mut self, line: &str, cwd: &PathBuf) {
+        if self.sessions.is_empty() {
+            self.new_tab(cwd);
+        }
+        if self.collapsed {
+            self.collapsed = false;
+        }
+        self.active = true;
+        let mut s = line.to_string();
+        if !s.ends_with('\r') && !s.ends_with('\n') {
+            s.push('\r');
+        }
+        self.send_bytes(s.as_bytes());
+    }
+
     /// Map a pressed key to pty bytes. Returns None to leave the event alone
     /// (notably Ctrl+S stays free for editor save, plain chars come via Text).
     fn key_to_bytes(
@@ -297,6 +500,9 @@ impl Terminal {
         }
     }
 
+}
+
+impl Session {
     /// Answer host queries (DSR cursor report, DSR status, DA) so shells
     /// like PowerShell/PSReadLine don't block waiting for a reply.
     fn respond_to_queries(&mut self, chunk: &[u8]) {
@@ -368,7 +574,8 @@ impl Terminal {
         }
     }
 
-    pub fn poll(&mut self) {
+    /// Take whatever this shell's reader thread has produced.
+    fn poll(&mut self) {
         let chunks: Vec<Vec<u8>> = if let Some(rx) = &self.rx {
             let mut out = Vec::new();
             while let Ok(chunk) = rx.try_recv() {
@@ -391,107 +598,239 @@ impl Terminal {
         }
     }
 
-    /// Small vector-style maximize/restore icon (no font glyph needed).
-    fn maximize_icon(ui: &mut eframe::egui::Ui, fullscreen: bool) -> eframe::egui::Response {
-        use eframe::egui::{Sense, Stroke, vec2};
-        let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter_at(rect);
-            if resp.hovered() {
-                painter.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
-            }
-            let stroke = Stroke::new(1.5, ui.visuals().text_color());
-            if fullscreen {
-                painter.rect_stroke(
-                    eframe::egui::Rect::from_min_size(rect.min + vec2(7.0, 3.0), vec2(9.0, 9.0)),
-                    1.0,
-                    stroke,
-                    eframe::egui::StrokeKind::Middle,
-                );
-                painter.rect_stroke(
-                    eframe::egui::Rect::from_min_size(rect.min + vec2(3.0, 7.0), vec2(9.0, 9.0)),
-                    1.0,
-                    stroke,
-                    eframe::egui::StrokeKind::Middle,
-                );
-            } else {
-                painter.rect_stroke(
-                    eframe::egui::Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(12.0, 12.0)),
-                    1.0,
-                    stroke,
-                    eframe::egui::StrokeKind::Middle,
-                );
-            }
-        }
-        resp
-    }
+}
 
+impl Terminal {
     pub fn ui(&mut self, ui: &mut eframe::egui::Ui, cwd: &PathBuf) {
+        // Closing the last tab takes the section away entirely, and `hidden`
+        // is what stops `ui()` being called — but guard here too, so no future
+        // call path can index an empty session list.
+        if self.sessions.is_empty() {
+            return;
+        }
         self.ensure_started(cwd);
         self.poll();
 
-        let catcher_id = ui.make_persistent_id("snor_term_catcher");
-        let is_focused = ui.memory(|m| m.has_focus(catcher_id));
+        let is_active = self.active;
+        let accent = crate::theme::accent();
+
+        // Read what the header needs before opening the closure. Borrowing
+        // `self.sessions` for the tab strip while the same closure also wants
+        // `&mut self` for close/new does not work, and cloning a handful of
+        // short titles per frame is cheaper than restructuring around it.
+        let titles: Vec<String> = self.sessions.iter().map(|s| s.title.clone()).collect();
+        let active_tab = self.active_tab;
+        let error = self.session().and_then(|s| s.error.clone());
+        let reveal_active_tab = self.reveal_active_tab;
+
+        let mut switch_to: Option<usize> = None;
+        let mut close_tab: Option<usize> = None;
+        let mut open_tab = false;
 
         ui.horizontal(|ui| {
-            let max_resp = Self::maximize_icon(ui, self.fullscreen);
-            if max_resp
-                .on_hover_text(if self.fullscreen {
-                    "restore terminal"
-                } else {
-                    "maximize terminal"
-                })
-                .clicked()
-            {
-                self.fullscreen = !self.fullscreen;
-                if self.fullscreen {
-                    self.collapsed = false;
-                }
+            // One pill per shell, in a row that scrolls once there are more
+            // than fit — the same treatment the editor's file tabs get. The
+            // reference has a single tab with a "+" beside it; this is that
+            // row, able to hold more than one.
+            //
+            // The width is bounded rather than left to `available_width`
+            // because the row shares its line with the right-hand controls:
+            // an unbounded scroll area claims the whole line and pushes them
+            // off it.
+            eframe::egui::ScrollArea::horizontal()
+                .id_salt("snor_term_tabs")
+                .max_width((ui.available_width() - TERM_HDR_RIGHT_W).max(140.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (idx, title) in titles.iter().enumerate() {
+                            let active = idx == active_tab;
+                            let pill = eframe::egui::Frame::NONE
+                                .fill(if active {
+                                    crate::theme::tab_active()
+                                } else {
+                                    eframe::egui::Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    eframe::egui::Stroke::new(1.0, crate::theme::hairline())
+                                } else {
+                                    eframe::egui::Stroke::NONE
+                                })
+                                .corner_radius(6.0)
+                                .inner_margin(eframe::egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            eframe::egui::RichText::new(">_")
+                                                .size(12.0)
+                                                .family(crate::theme::medium())
+                                                .color(accent),
+                                        );
+                                        let label = eframe::egui::RichText::new(title)
+                                            .size(12.5)
+                                            .color(if active {
+                                                crate::theme::text()
+                                            } else {
+                                                crate::theme::dim_text()
+                                            });
+                                        if ui
+                                            .add(
+                                                eframe::egui::Label::new(label)
+                                                    .sense(eframe::egui::Sense::click()),
+                                            )
+                                            .clicked()
+                                        {
+                                            switch_to = Some(idx);
+                                        }
+                                        if crate::icons::icon_button(
+                                            ui,
+                                            16.0,
+                                            "close terminal",
+                                            crate::icons::close_x,
+                                        )
+                                        .clicked()
+                                        {
+                                            close_tab = Some(idx);
+                                        }
+                                    });
+                                });
+                            // Bring the active pill into view when the
+                            // selection changed. Without this, opening a shell
+                            // on a strip that is already full leaves the new
+                            // tab clipped at the edge, so the shell you just
+                            // asked for is the one you cannot see.
+                            if active && reveal_active_tab {
+                                pill.response
+                                    .scroll_to_me(Some(eframe::egui::Align::Center));
+                            }
+                        }
+                    });
+                });
+            // One-shot: consumed, so the strip is free to be scrolled by hand
+            // from the next frame on.
+            self.reveal_active_tab = false;
+            // Outside the scroll area on purpose. Inside it, the "+" is laid
+            // out after the last pill, so once there are more tabs than fit it
+            // scrolls off the strip along with them and there is no longer any
+            // way to open another one.
+            if crate::icons::icon_button(ui, 20.0, "new terminal", crate::icons::plus).clicked() {
+                open_tab = true;
             }
-            if ui
-                .small_button(if self.collapsed { "+" } else { "-" })
-                .clicked()
-            {
-                self.collapsed = !self.collapsed;
+
+            // Applied after the strip is built, so the list is not mutated
+            // while it is being iterated.
+            if let Some(i) = switch_to {
+                self.active_tab = i;
+                self.active = true;
+                self.reveal_active_tab = true;
             }
-            ui.heading("Terminal");
-            ui.label(
-                eframe::egui::RichText::new(if self.running {
-                    "powershell.exe"
-                } else {
-                    "stopped"
-                })
-                .small()
-                .color(crate::theme::dim_text()),
-            );
-            if is_focused {
+            if let Some(i) = close_tab {
+                self.close_tab(i);
+            }
+            if open_tab {
+                self.new_tab(cwd);
+            }
+
+            if is_active {
+                ui.label(eframe::egui::RichText::new("●").size(11.5).color(accent));
+            } else {
                 ui.label(
-                    eframe::egui::RichText::new("●")
-                        .small()
-                        .color(crate::theme::accent()),
+                    eframe::egui::RichText::new("click to type")
+                        .size(11.5)
+                        .color(crate::theme::faint()),
                 );
             }
             ui.with_layout(
                 eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
                 |ui| {
-                    if ui.small_button("clear").clicked() {
-                        self.parser = vt100::Parser::new(ROWS, COLS, SCROLLBACK);
+                    if crate::icons::icon_button(ui, 20.0, "clear screen", |p, r, c| {
+                        crate::icons::trash(p, r, c)
+                    })
+                    .clicked()
+                        && let Some(session) = self.session_mut()
+                    {
+                        session.parser = vt100::Parser::new(ROWS, COLS, SCROLLBACK);
                     }
-                    if ui.small_button("restart").clicked() {
-                        self.started = false;
-                        self.rx = None;
-                        self.writer = None;
-                        self._child = None;
-                        self._master = None;
-                        self.parser = vt100::Parser::new(ROWS, COLS, SCROLLBACK);
+                    let fullscreen = self.fullscreen;
+                    if crate::icons::icon_button(
+                        ui,
+                        20.0,
+                        if fullscreen {
+                            "restore terminal"
+                        } else {
+                            "maximize terminal"
+                        },
+                        |p, r, c| crate::icons::maximize(p, r, c, fullscreen),
+                    )
+                    .clicked()
+                    {
+                        self.fullscreen = !self.fullscreen;
+                        if self.fullscreen {
+                            self.collapsed = false;
+                        }
+                    }
+                    // An icon, not a `small_button`: the reference's terminal
+                    // header is icons only, and a default-chrome text button
+                    // between two flat glyphs read as bolted on.
+                    if crate::icons::icon_button(ui, 20.0, "restart powershell", |p, r, c| {
+                        crate::icons::refresh(p, r.shrink(2.0), c)
+                    })
+                    .clicked()
+                    {
+                        // Restart this shell only. The other tabs keep their
+                        // own ptys and their own scrollback.
+                        if let Some(session) = self.session_mut() {
+                            session.started = false;
+                            session.rx = None;
+                            session.writer = None;
+                            session._child = None;
+                            session._master = None;
+                            session.parser = vt100::Parser::new(ROWS, COLS, SCROLLBACK);
+                            session.error = None;
+                        }
                         self.ensure_started(cwd);
+                    }
+                    // Shell picker look, like the reference (single shell).
+                    eframe::egui::Frame::NONE
+                        .fill(crate::theme::tab_active())
+                        .stroke(eframe::egui::Stroke::new(1.0, crate::theme::hairline()))
+                        .corner_radius(6.0)
+                        .inner_margin(eframe::egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                eframe::egui::RichText::new("powershell")
+                                    .size(11.5)
+                                    .color(crate::theme::dim_text()),
+                            );
+                        });
+                    // Collapse / expand.
+                    //
+                    // Lives here, not beside the tab strip's "+": the two were
+                    // adjacent, and while the panel was collapsed the toggle
+                    // drew a "+" of its own, so the header showed two identical
+                    // plus glyphs side by side. A chevron also states what the
+                    // control does — it moves the panel edge — where a plus
+                    // read as "add", which is the neighbouring button's job.
+                    let collapsed = self.collapsed;
+                    if crate::icons::icon_button(
+                        ui,
+                        20.0,
+                        if collapsed {
+                            "expand terminal"
+                        } else {
+                            "collapse terminal"
+                        },
+                        |p, r, c| crate::icons::chevron_v(p, r.shrink(5.0), !collapsed, c),
+                    )
+                    .clicked()
+                    {
+                        self.collapsed = !self.collapsed;
                     }
                 },
             );
         });
 
-        if let Some(err) = &self.error {
-            ui.colored_label(eframe::egui::Color32::from_rgb(0xE0, 0x6C, 0x75), err);
+        if let Some(err) = &error {
+            ui.colored_label(crate::theme::danger(), err);
         }
 
         if self.collapsed {
@@ -500,77 +839,128 @@ impl Terminal {
 
         ui.separator();
 
-        let job = term_job(self.parser.screen());
-        let grid_max = (ui.available_height() - 34.0).max(60.0);
+        let job = match self.session() {
+            Some(session) => term_job(session.parser.screen()),
+            None => return,
+        };
+        // No input widget at all: the grid itself is the click-to-type area.
+        // `active` latches on grid click. Forwarding is additionally gated on
+        // no other widget holding keyboard focus, so keystrokes never leak
+        // between the shell and the editor in either direction.
+        //
+        // Why not a plain egui focus id? Two verified egui 0.36 behaviors
+        // forbid it: (1) a requested-but-never-interacted id is dropped by
+        // the dead-man's switch in `Memory::end_pass`, so a dummy id loses
+        // "focus" ~1 frame after the click; (2) the focus-lock filter type
+        // (`EventFilter`) is crate-private, so Tab/arrows/Escape can't be
+        // locked to a custom widget the way `egui_tty` does on newer egui.
+        let grid_max = (ui.available_height() - 4.0).max(60.0);
+        let mut grid_clicked = false;
         eframe::egui::ScrollArea::vertical()
             .id_salt("snor_term_grid")
             .max_height(grid_max)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let resp = ui.add(
-                    eframe::egui::Label::new(job)
-                        .extend()
-                        .sense(eframe::egui::Sense::click()),
-                );
-                if resp.clicked() {
-                    ui.memory_mut(|m| m.request_focus(catcher_id));
-                }
+                ui.push_id("snor_term_grid_label", |ui| {
+                    let resp = ui.add(
+                        eframe::egui::Label::new(job)
+                            .extend()
+                            .sense(eframe::egui::Sense::click()),
+                    );
+                    grid_clicked = resp.clicked();
+                });
             });
+        if grid_clicked {
+            self.active = true;
+        }
 
-        // Special keys go straight to the pty (pre-consumed so the catcher
-        // TextEdit below never sees them). Printable text + paste arrive
-        // through the catcher, which uses TextEdit's proven input path.
-        if ui.memory(|m| m.has_focus(catcher_id)) {
-            use eframe::egui::{Event, Key};
-            let events = ui.input(|i| i.events.clone());
-            for ev in &events {
-                if let Event::Key {
-                    key,
+        // Type-directly-in-terminal: while latched active and no real widget
+        // (editor, find box, explorer field) owns the keyboard, printable
+        // text + paste + special keys go straight to the pty.
+        use eframe::egui::{Event, Key};
+        let events = ui.input(|i| i.events.clone());
+        let pointer_busy = ui.input(|i| i.pointer.any_click());
+        let focused_none = ui.memory(|m| m.focused().is_none());
+
+        // Tab/Shift+Tab from an unfocused state is grabbed by the first
+        // widget that wants focus (`Memory::interested_in_focus`), which
+        // would yank keystrokes into the editor and break shell completion.
+        // Hand it back when no click was involved; the Tab byte itself is
+        // still forwarded below.
+        let tab_pressed = events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Tab,
                     pressed: true,
-                    modifiers,
                     ..
-                } = ev
-                {
-                    // Never steal editor save / find.
-                    if matches!(key, Key::S | Key::F) && (modifiers.ctrl || modifiers.command) {
-                        continue;
+                }
+            )
+        });
+        if self.active
+            && !focused_none
+            && self.focus_clear
+            && tab_pressed
+            && !pointer_busy
+            && let Some(id) = ui.memory(|m| m.focused())
+        {
+            ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        let clear_now = ui.memory(|m| m.focused().is_none());
+        if self.active && clear_now {
+            for ev in &events {
+                match ev {
+                    Event::Text(text) => {
+                        self.send_bytes(text.as_bytes());
                     }
-                    if let Some(bytes) = Self::key_to_bytes(*key, *modifiers) {
-                        self.send_bytes(bytes);
-                        ui.input_mut(|i| {
-                            i.consume_key(*modifiers, *key);
-                        });
+                    Event::Paste(text) => {
+                        self.send_bytes(text.as_bytes());
                     }
+                    Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        // Never steal editor save / find.
+                        if matches!(key, Key::S | Key::F) && (modifiers.ctrl || modifiers.command)
+                        {
+                            continue;
+                        }
+                        if let Some(bytes) = Self::key_to_bytes(*key, *modifiers) {
+                            self.send_bytes(bytes);
+                            ui.input_mut(|i| {
+                                i.consume_key(*modifiers, *key);
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
+        } else if !clear_now {
+            // A real widget owns the keyboard: drop the latch so the next
+            // keystroke can't leak into the shell.
+            self.active = false;
         }
-
-        // Invisible-ish input catcher: collects printable chars (and paste)
-        // via TextEdit, flushes them to the pty every frame.
-        ui.add(
-            eframe::egui::TextEdit::singleline(&mut self.key_catcher)
-                .id(catcher_id)
-                .frame(eframe::egui::Frame::NONE)
-                .desired_width(1.0),
-        );
-        if !self.key_catcher.is_empty() {
-            let pending = std::mem::take(&mut self.key_catcher);
-            self.send_bytes(pending.as_bytes());
-        }
+        self.focus_clear = clear_now;
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if let Some(child) = self._child.as_mut() {
-            let _ = child.kill();
+        // Every shell, not just the visible one: a background tab's
+        // powershell would otherwise outlive the app that spawned it.
+        for session in &mut self.sessions {
+            if let Some(child) = session._child.as_mut() {
+                let _ = child.kill();
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Terminal;
+    use super::{Session, Terminal};
     use eframe::egui::{Key, Modifiers};
 
     #[test]
@@ -616,19 +1006,221 @@ mod tests {
             Terminal::key_to_bytes(Key::C, ctrl),
             Some([0x03].as_slice())
         );
-        // Plain letters travel via the catcher TextEdit, not keys.
+        // Plain letters travel via Text events, not keys.
         assert_eq!(Terminal::key_to_bytes(Key::A, Modifiers::NONE), None);
     }
 
     #[test]
     fn query_responder_handles_split_sequences() {
         let mut t = Terminal::new();
-        t.respond_to_queries(b"\x1b[");
-        assert!(!t.inq.is_empty(), "partial sequence must be kept");
-        t.respond_to_queries(b"6n");
-        t.respond_to_queries(b"\x1b[?2026$p");
-        t.respond_to_queries(b"\x1b[c");
-        t.respond_to_queries(b"plain text without escapes");
-        assert!(t.inq.len() <= 64);
+        sm(&mut t).respond_to_queries(b"\x1b[");
+        assert!(
+            !s(&t).inq.is_empty(),
+            "partial sequence must be kept"
+        );
+        sm(&mut t).respond_to_queries(b"6n");
+        sm(&mut t).respond_to_queries(b"\x1b[?2026$p");
+        sm(&mut t).respond_to_queries(b"\x1b[c");
+        sm(&mut t).respond_to_queries(b"plain text without escapes");
+        assert!(s(&t).inq.len() <= 64);
+    }
+
+    /// The active shell, for tests where "there is a shell" is the invariant.
+    /// `session()` itself is `Option` because the panel can be emptied.
+    fn s(t: &Terminal) -> &Session {
+        t.session().expect("test expects a live session")
+    }
+
+    fn sm(t: &mut Terminal) -> &mut Session {
+        t.session_mut().expect("test expects a live session")
+    }
+
+    /// Tabs are independent, and switching reads each shell's own screen.
+    #[test]
+    fn tabs_spawn_and_switch() {
+        let mut t = Terminal::new();
+        assert_eq!(t.sessions.len(), 1);
+        assert_eq!(t.active_tab, 0);
+        assert_eq!(s(&t).title, "powershell");
+
+        // A second tab is titled "powershell 2", not "powershell 1", and
+        // becomes active on creation.
+        t.open_stub_tab();
+        assert_eq!(t.sessions.len(), 2);
+        assert_eq!(t.active_tab, 1);
+        assert_eq!(s(&t).title, "powershell 2");
+
+        // Switching back reads the first shell's own screen.
+        t.active_tab = 0;
+        assert_eq!(s(&t).title, "powershell");
+    }
+
+    /// Closing the last tab takes the whole section away, and `reveal` brings
+    /// it back with a fresh shell. There is no "a shell must always exist"
+    /// rule — the terminal is optional.
+    #[test]
+    fn closing_the_last_tab_hides_the_panel_and_reveal_restores_it() {
+        let cwd = std::env::temp_dir();
+        let mut t = Terminal::new();
+        assert!(!t.hidden);
+
+        t.close_tab(0);
+        assert!(t.sessions.is_empty(), "the last shell must be closable");
+        assert!(t.hidden, "an empty terminal takes the section away");
+        assert!(!t.active, "no shell means nothing to type into");
+        assert!(t.session().is_none(), "no session to hand out");
+
+        // An out-of-range index on an empty panel is a no-op, not a panic.
+        t.close_tab(9);
+        assert!(t.sessions.is_empty());
+
+        t.reveal(&cwd);
+        assert!(!t.hidden);
+        assert!(!t.collapsed);
+        assert_eq!(t.sessions.len(), 1, "reveal must spawn a fresh shell");
+        assert_eq!(s(&t).title, "powershell", "and restart the numbering");
+    }
+
+    /// Closing a tab *before* the active one must not shift the selection
+    /// onto a different shell than the user was looking at.
+    #[test]
+    fn closing_an_earlier_tab_keeps_the_same_shell_selected() {
+        let mut t = Terminal::new();
+        t.open_stub_tab();
+        t.open_stub_tab();
+        t.active_tab = 2;
+        assert_eq!(s(&t).title, "powershell 3");
+        t.close_tab(0);
+        // Index 2 clamped to the new last index — the same shell, now at 1.
+        assert_eq!(t.sessions.len(), 2);
+        assert_eq!(s(&t).title, "powershell 3");
+    }
+
+    /// Numbering takes the lowest free slot rather than counting ever upward.
+    /// A monotonic counter produced "powershell 6", "powershell 7" after the
+    /// panel had been emptied, a sequence the user cannot account for.
+    #[test]
+    fn tab_numbers_take_the_lowest_free_slot() {
+        let mut t = Terminal::new();
+        t.open_stub_tab();
+        t.open_stub_tab();
+        assert_eq!(titles(&t), ["powershell", "powershell 2", "powershell 3"]);
+
+        // Closing a middle tab frees its number for the next shell, and no
+        // label is ever duplicated.
+        t.close_tab(1);
+        t.open_stub_tab();
+        assert_eq!(titles(&t), ["powershell", "powershell 3", "powershell 2"]);
+
+        // Emptying the panel resets the sequence entirely.
+        for i in (0..t.sessions.len()).rev() {
+            t.close_tab(i);
+        }
+        assert!(t.sessions.is_empty());
+        t.open_stub_tab();
+        assert_eq!(titles(&t), ["powershell"], "numbering must restart");
+    }
+
+    fn titles(t: &Terminal) -> Vec<&str> {
+        t.sessions.iter().map(|s| s.title.as_str()).collect()
+    }
+
+    fn headless_raw() -> eframe::egui::RawInput {
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Proves the previous bug: a focus id that is requested but never
+    /// attached to an interacted widget is dropped by egui's dead-man's
+    /// switch (`Memory::end_pass`), so it can NOT gate terminal input.
+    #[test]
+    fn uninteracted_focus_id_does_not_survive() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        let dummy = egui::Id::new("snor_dummy_focus_probe");
+        ctx.run_ui(headless_raw(), |ui| {
+            ui.label("idle");
+            ui.memory_mut(|m| m.request_focus(dummy));
+        })
+        .drop_without_applying_deltas();
+        assert!(ctx.memory(|m| m.has_focus(dummy)));
+        // Two plain frames with no interact of `dummy`.
+        for _ in 0..2 {
+            ctx.run_ui(headless_raw(), |ui| {
+                ui.label("idle");
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(
+            !ctx.memory(|m| m.has_focus(dummy)),
+            "dummy focus must be dropped; gating terminal input on it loses keystrokes"
+        );
+    }
+
+    /// Proves the fixed mechanism: an interacted widget's own response id
+    /// (the pattern the terminal grid now relies on via its latched
+    /// `active` flag + real-focus gate) keeps requested focus across frames.
+    #[test]
+    fn interacted_label_keeps_requested_focus() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        let mut grid_id: Option<egui::Id> = None;
+        for frame in 0..5 {
+            ctx.run_ui(headless_raw(), |ui| {
+                let resp = ui.add(egui::Label::new("grid").sense(egui::Sense::click()));
+                if frame == 0 {
+                    resp.request_focus();
+                }
+                grid_id = Some(resp.id);
+            })
+            .drop_without_applying_deltas();
+            assert!(
+                ctx.memory(|m| m.has_focus(grid_id.unwrap())),
+                "interacted label must retain focus on frame {frame}"
+            );
+        }
+    }
+
+    /// End-to-end through the real ConPTY powershell: a typed line must be
+    /// echoed back on the vt100 screen. Covers spawn, write, read, poll and
+    /// the DSR/CPR query responder — everything except the OS key event.
+    #[cfg(windows)]
+    #[test]
+    fn pty_powershell_echo_roundtrip() {
+        use std::time::{Duration, Instant};
+        let mut t = Terminal::new();
+        t.ensure_started(&std::env::temp_dir());
+        let t0 = Instant::now();
+        while s(&t).total_bytes == 0 && s(&t).error.is_none() && t0.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            t.poll();
+        }
+        assert!(s(&t).error.is_none(), "pty spawn failed: {:?}", s(&t).error);
+        assert!(
+            s(&t).total_bytes > 0,
+            "powershell printed nothing in 10s; cannot verify input path"
+        );
+        t.send_bytes(b"echo SNORPTYOK123\r");
+        let t1 = Instant::now();
+        let mut seen = false;
+        while t1.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+            t.poll();
+            if s(&t).parser.screen().contents().contains("SNORPTYOK123") {
+                seen = true;
+                break;
+            }
+        }
+        assert!(
+            seen,
+            "typed line never echoed — shell not responding to pty input"
+        );
     }
 }
+

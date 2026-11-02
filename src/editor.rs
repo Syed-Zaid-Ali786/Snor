@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 const LARGE_FILE_BYTES: usize = 500_000;
 const PLAIN_HIGHLIGHT_BYTES: usize = 200_000;
 
+/// Distance between code lines, and therefore between gutter numbers.
+///
+/// The reference mock sets 27.5px between lines against a 17px ink height —
+/// a leading of roughly 1.6x. At 125% that is 22pt. egui's own default is
+/// close to 1.2x, which is why our code looked cramped beside the mock.
+const CODE_LINE_H: f32 = 22.0;
+
 fn language_for(path: &Path) -> &'static str {
     match path
         .extension()
@@ -65,16 +72,16 @@ fn keywords(lang: &str) -> &'static [&'static str] {
 }
 
 fn color_keyword() -> egui::Color32 {
-    egui::Color32::from_rgb(0x7D, 0xD3, 0xA8)
+    egui::Color32::from_rgb(0x7A, 0xA2, 0xF7)
 }
 fn color_string() -> egui::Color32 {
-    egui::Color32::from_rgb(0xD9, 0xA8, 0x6C)
+    egui::Color32::from_rgb(0x98, 0xC3, 0x79)
 }
 fn color_comment() -> egui::Color32 {
-    egui::Color32::from_rgb(0x8B, 0x94, 0xA3)
+    egui::Color32::from_rgb(0x7A, 0x85, 0x77)
 }
 fn color_number() -> egui::Color32 {
-    egui::Color32::from_rgb(0x7A, 0xA2, 0xF7)
+    egui::Color32::from_rgb(0xFF, 0x9E, 0x64)
 }
 fn color_normal() -> egui::Color32 {
     egui::Color32::from_rgb(0xD5, 0xDA, 0xE2)
@@ -82,6 +89,166 @@ fn color_normal() -> egui::Color32 {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn tab_badge(ui: &mut egui::Ui, filename: &str) {
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    if !ui.is_rect_visible(slot) {
+        return;
+    }
+    let painter = ui.painter_at(slot);
+    // The reference fills the badge with the accent colour and knocks the
+    // letter out in the panel colour; non-source files get a page glyph.
+    match crate::theme::file_letter(filename) {
+        Some(letter) => crate::icons::badge_filled(
+            &painter,
+            slot,
+            letter,
+            9.5,
+            crate::theme::accent(),
+            crate::theme::on_accent(),
+        ),
+        None => crate::icons::doc(&painter, slot.shrink(1.0), crate::theme::dim_text()),
+    }
+}
+
+/// The Run button: a play triangle plus a label, sized to its own text.
+fn run_button(ui: &mut egui::Ui) -> egui::Response {
+    let accent = crate::theme::accent();
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Run".to_owned(), egui::FontId::proportional(13.0), accent);
+    let pad = egui::vec2(10.0, 4.0);
+    let tri = 11.0;
+    let gap = 6.0;
+    let size = egui::vec2(
+        pad.x * 2.0 + tri + gap + galley.size().x,
+        (pad.y * 2.0 + galley.size().y).max(pad.y * 2.0 + tri),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            6.0,
+            if resp.hovered() {
+                egui::Color32::from_rgb(0x25, 0x38, 0x2E)
+            } else {
+                crate::theme::tab_active()
+            },
+        );
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, crate::theme::hairline()),
+            egui::StrokeKind::Middle,
+        );
+        crate::icons::play(
+            &painter,
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + pad.x + tri * 0.5, rect.center().y),
+                egui::vec2(tri, tri),
+            ),
+            accent,
+        );
+        painter.galley(
+            egui::pos2(
+                rect.left() + pad.x + tri + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            accent,
+        );
+    }
+    resp.on_hover_text("send `cargo run` to the terminal")
+}
+
+/// Padding and face for a prompt button, shared by the measuring pass and the
+/// painting pass so the two cannot drift apart.
+const PROMPT_PAD_X: f32 = 16.0;
+const PROMPT_PAD_Y: f32 = 7.0;
+const PROMPT_FONT: f32 = 13.0;
+
+/// Width a prompt button will occupy, so a row of them can be centred before
+/// any of them has been laid out.
+fn prompt_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(PROMPT_FONT),
+        egui::Color32::WHITE,
+    );
+    PROMPT_PAD_X * 2.0 + galley.size().x
+}
+
+/// Height of a prompt button. Both take this so the pair line up.
+fn prompt_button_height(ui: &egui::Ui) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        "X".to_owned(),
+        egui::FontId::proportional(PROMPT_FONT),
+        egui::Color32::WHITE,
+    );
+    PROMPT_PAD_Y * 2.0 + galley.size().y
+}
+
+/// One action in the empty state, painted into a rect the caller has already
+/// reserved.
+///
+/// The rect is passed in rather than allocated here because the two buttons
+/// are centred as a *pair*. Laying them out with
+/// `Layout::left_to_right(Align::Center)` looks like the obvious way to do
+/// that, but egui sizes such a frame to the whole available height
+/// (`Layout::next_frame_ignore_wrap`: a horizontal layout whose vertical align
+/// is `Center` fills the height) and then `Placer::advance_after_rects`
+/// expands the parent to the whole frame. The row therefore sank to the middle
+/// of the pane and swallowed the space the tertiary link below it needed, so
+/// the link was laid out past the bottom and clipped away. Reserving one rect
+/// and dividing it keeps the row's height exactly the button height.
+///
+/// `primary` fills with the accent and knocks the label out of it; the other is
+/// outlined. That asymmetry is the point — the two are a recommendation and an
+/// alternative, not two equal choices.
+fn prompt_button_at(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    label: &str,
+    primary: bool,
+) -> egui::Response {
+    let resp = ui.interact(rect, ui.id().with(label), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let color = if primary {
+            crate::theme::on_accent()
+        } else {
+            crate::theme::text()
+        };
+        let fill = if primary {
+            if resp.hovered() {
+                crate::theme::accent().gamma_multiply(1.18)
+            } else {
+                crate::theme::accent()
+            }
+        } else if resp.hovered() {
+            egui::Color32::from_rgb(0x25, 0x38, 0x2E)
+        } else {
+            crate::theme::tab_active()
+        };
+        painter.rect_filled(rect, 7.0, fill);
+        if !primary {
+            painter.rect_stroke(
+                rect,
+                7.0,
+                egui::Stroke::new(1.0, crate::theme::hairline()),
+                egui::StrokeKind::Middle,
+            );
+        }
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(PROMPT_FONT),
+            color,
+        );
+        painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn highlight_job(text: &str, lang: &str) -> egui::text::LayoutJob {
@@ -128,7 +295,7 @@ pub fn highlight_job(text: &str, lang: &str) -> egui::text::LayoutJob {
         ..Default::default()
     };
 
-    let bytes = text.as_bytes();
+    let text_len = text.len();
     let mut i = 0;
     let mut word = String::new();
     let flush_word = |word: &mut String, job: &mut LayoutJob| {
@@ -148,71 +315,99 @@ pub fn highlight_job(text: &str, lang: &str) -> egui::text::LayoutJob {
         word.clear();
     };
 
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    while i < text_len {
+        // SAFETY: `i` is always advanced by full `char` lengths below (or over
+        // ASCII bytes like '\n'), so it stays on a char boundary and this
+        // `chars().next()` never panics on multi-byte text (e.g. em-dash in .md).
+        let c: char = match text[i..].chars().next() {
+            Some(ch) => ch,
+            None => break,
+        };
+        let clen = c.len_utf8();
         // line comments: // for most, # for toml/py/ps1/md
         let hash_comment = matches!(lang, "toml" | "py" | "ps1" | "md");
-        if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' && !hash_comment {
+        if c == '/' && text[i..].starts_with("//") && !hash_comment {
             flush_word(&mut word, &mut job);
             let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+            while i < text_len && text.as_bytes()[i] != b'\n' {
+                // '\n' is 1 byte; scan char-wise so `i` stays on a boundary.
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
             }
-            job.append(&text[start..i], 0.0, fmt_com.clone());
+            if let Some(slice) = text.get(start..i) {
+                job.append(slice, 0.0, fmt_com.clone());
+            }
             continue;
         }
         if c == '#' && hash_comment {
             flush_word(&mut word, &mut job);
             let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+            while i < text_len && text.as_bytes()[i] != b'\n' {
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
             }
-            job.append(&text[start..i], 0.0, fmt_com.clone());
+            if let Some(slice) = text.get(start..i) {
+                job.append(slice, 0.0, fmt_com.clone());
+            }
             continue;
         }
         if c == '"' || c == '\'' {
             flush_word(&mut word, &mut job);
             let quote = c;
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                let d = bytes[i] as char;
+            i += clen;
+            while i < text_len {
+                let d: char = match text[i..].chars().next() {
+                    Some(ch) => ch,
+                    None => break,
+                };
                 if d == '\\' {
-                    i += 2;
+                    // escape: skip backslash + next char (whatever its width)
+                    i += d.len_utf8();
+                    if let Some(next) = text[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
                     continue;
                 }
-                i += 1;
+                i += d.len_utf8();
                 if d == quote {
                     break;
                 }
-                if quote == '\'' && (d == '\n') {
+                if quote == '\'' && d == '\n' {
                     break;
                 }
             }
-            let end = i.min(text.len());
-            job.append(&text[start..end], 0.0, fmt_str.clone());
+            let end = i.min(text_len);
+            if let Some(slice) = text.get(start..end) {
+                job.append(slice, 0.0, fmt_str.clone());
+            }
             continue;
         }
         if c.is_ascii_digit() && word.is_empty() {
             let start = i;
-            while i < bytes.len()
-                && ((bytes[i] as char).is_ascii_alphanumeric()
-                    || bytes[i] == b'.'
-                    || bytes[i] == b'_')
-            {
-                i += 1;
+            while i < text_len {
+                let b = text.as_bytes()[i];
+                if b.is_ascii_alphanumeric() || b == b'.' || b == b'_' {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
-            job.append(&text[start..i], 0.0, fmt_num.clone());
+            if let Some(slice) = text.get(start..i) {
+                job.append(slice, 0.0, fmt_num.clone());
+            }
             continue;
         }
         if is_word_char(c) {
             word.push(c);
-            i += 1;
+            i += clen;
             continue;
         }
         flush_word(&mut word, &mut job);
-        job.append(&text[i..i + 1], 0.0, fmt_normal.clone());
-        i += 1;
+        if let Some(slice) = text.get(i..i + clen) {
+            job.append(slice, 0.0, fmt_normal.clone());
+        }
+        i += clen;
     }
     flush_word(&mut word, &mut job);
     job
@@ -282,6 +477,20 @@ pub struct Editor {
     find_hits: Vec<usize>,
     find_pos: usize,
     find_focus_req: bool,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    /// Set by the Run button; the app shell consumes it to send
+    /// `cargo run` to the terminal.
+    pub want_run: bool,
+    /// Set by the empty state's "New file". The editor cannot reach the file
+    /// tree, so the shell consumes this to reveal the Workspace panel and
+    /// open its inline name field.
+    pub want_new_file: bool,
+    /// Set by the empty state's "Open from Workspace": reveal the panel so a
+    /// file can be picked. Separate from `want_new_file` because revealing is
+    /// all it should do — starting the create flow as well would put a text
+    /// field in front of someone who asked to browse.
+    pub want_workspace: bool,
 }
 
 impl Editor {
@@ -296,6 +505,11 @@ impl Editor {
             find_hits: Vec::new(),
             find_pos: 0,
             find_focus_req: false,
+            cursor_line: 1,
+            cursor_col: 1,
+            want_run: false,
+            want_new_file: false,
+            want_workspace: false,
         }
     }
 
@@ -312,6 +526,122 @@ impl Editor {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+    }
+
+    pub fn active_lang(&self) -> String {
+        self.tabs
+            .get(self.active)
+            .map(|b| match b.lang.as_str() {
+                "rust" => "Rust".to_string(),
+                "toml" => "TOML".to_string(),
+                "json" => "JSON".to_string(),
+                "js" => "JavaScript".to_string(),
+                "ts" => "TypeScript".to_string(),
+                "py" => "Python".to_string(),
+                "ps1" => "PowerShell".to_string(),
+                "md" => "Markdown".to_string(),
+                _ => "Text".to_string(),
+            })
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    /// What the editor shows when nothing is open.
+    ///
+    /// The editor's chrome — tab strip, separator, gutter, code area — is not
+    /// drawn at all. An empty tab strip above an empty gutter reads as a
+    /// broken editor rather than an idle one, and the gutter's line numbers
+    /// especially look like a file that failed to load. What replaces it is a
+    /// short invitation with the two things a person actually wants next.
+    fn empty_state(&mut self, ui: &mut egui::Ui, workdir: &std::path::Path) {
+        if let Some(err) = &self.error {
+            ui.colored_label(crate::theme::danger(), err);
+        }
+        // Fill the column: a content-sized area would let the editor collapse
+        // and drag the split divider up with it.
+        egui::ScrollArea::both()
+            .id_salt("snor_editor_empty")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    // Roughly a third down, which reads as centred without
+                    // needing the content's measured height.
+                    ui.add_space((ui.available_height() * 0.3).max(24.0));
+
+                    let (glyph, _) =
+                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    if ui.is_rect_visible(glyph) {
+                        crate::icons::doc(
+                            &ui.painter_at(glyph),
+                            egui::Rect::from_center_size(glyph.center(), egui::vec2(26.0, 33.0)),
+                            crate::theme::faint(),
+                        );
+                    }
+
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("Nothing open yet")
+                            .size(17.0)
+                            .family(crate::theme::medium())
+                            .color(crate::theme::text()),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Pick a file from the Workspace panel, or start a new one.",
+                        )
+                        .size(12.5)
+                        .color(crate::theme::dim_text()),
+                    );
+                    ui.add_space(22.0);
+
+                    // The two actions, centred as a pair. One rect is
+                    // reserved for the whole row and divided between the
+                    // buttons; see `prompt_button_at` for why they are not
+                    // laid out with a nested horizontal layout.
+                    let gap = 10.0;
+                    let w_new = prompt_button_width(ui, "New file");
+                    let w_open = prompt_button_width(ui, "Open from Workspace");
+                    let h = prompt_button_height(ui);
+                    let (row, _) = ui.allocate_exact_size(
+                        egui::vec2(w_new + gap + w_open, h),
+                        egui::Sense::hover(),
+                    );
+                    let new_rect =
+                        egui::Rect::from_min_size(row.min, egui::vec2(w_new, h));
+                    let open_rect = egui::Rect::from_min_size(
+                        egui::pos2(row.min.x + w_new + gap, row.min.y),
+                        egui::vec2(w_open, h),
+                    );
+                    if prompt_button_at(ui, new_rect, "New file", true).clicked() {
+                        self.want_new_file = true;
+                    }
+                    if prompt_button_at(ui, open_rect, "Open from Workspace", false).clicked() {
+                        self.want_workspace = true;
+                    }
+
+                    ui.add_space(14.0);
+                    // Tertiary, and the reason it exists: the file dialog lives
+                    // on the tab strip's "+", and the strip is not drawn while
+                    // nothing is open, so without this there is no way left to
+                    // reach a file outside the project root.
+                    let browse = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new("or browse for a file elsewhere…")
+                                    .size(11.5)
+                                    .color(crate::theme::faint()),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if browse.clicked()
+                        && let Some(path) =
+                            rfd::FileDialog::new().set_directory(workdir).pick_file()
+                    {
+                        self.open_file(path);
+                    }
+                });
+            });
     }
 
     fn recompute_find(&mut self) {
@@ -340,9 +670,12 @@ impl Editor {
         let Some(&line) = self.find_hits.get(self.find_pos) else {
             return;
         };
-        let byte: usize = buf.text.lines().take(line).map(|l| l.len() + 1).sum();
-        let byte = byte.min(buf.text.len());
-        let ch = buf.text[..byte].chars().count();
+        let mut byte: usize = buf.text.lines().take(line).map(|l| l.len() + 1).sum();
+        byte = byte.min(buf.text.len());
+        while byte > 0 && !buf.text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        let ch = buf.text.get(..byte).map(|s| s.chars().count()).unwrap_or(0);
         let id = ui.make_persistent_id("snor_editor_text");
         let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
         state
@@ -364,30 +697,95 @@ impl Editor {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, workdir: &std::path::Path) {
+        // Nothing open: draw none of the editor's own chrome. See
+        // `empty_state` for why an empty tab strip and gutter are worse than
+        // no editor at all.
+        if self.tabs.is_empty() {
+            self.find_open = false;
+            self.empty_state(ui, workdir);
+            return;
+        }
+
+        // Tab bar: lang badge + name pills, file picker, Run button.
         ui.horizontal(|ui| {
             let mut close_idx: Option<usize> = None;
             let mut tab_switched = false;
-            for (idx, tab) in self.tabs.iter().enumerate() {
-                let name = tab
-                    .path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let label = if tab.dirty { format!("{name} *") } else { name };
-                if ui.selectable_label(idx == self.active, label).clicked() {
-                    self.active = idx;
-                    tab_switched = true;
+            egui::ScrollArea::horizontal()
+                .id_salt("snor_tabs")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (idx, tab) in self.tabs.iter().enumerate() {
+                            let name = tab
+                                .path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let label =
+                                if tab.dirty { format!("{name} *") } else { name.clone() };
+                            let active = idx == self.active;
+                            // The pill itself is the highlight, so the label
+                            // must not draw egui's own selection background.
+                            egui::Frame::NONE
+                                .fill(if active {
+                                    crate::theme::tab_active()
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    egui::Stroke::new(1.0, crate::theme::hairline())
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        tab_badge(ui, &name);
+                                        let text = egui::RichText::new(label).size(12.5).color(
+                                            if active {
+                                                crate::theme::text()
+                                            } else {
+                                                crate::theme::dim_text()
+                                            },
+                                        );
+                                        if ui
+                                            .add(egui::Label::new(text).sense(egui::Sense::click()))
+                                            .clicked()
+                                        {
+                                            self.active = idx;
+                                            tab_switched = true;
+                                        }
+                                        if crate::icons::icon_button(
+                                            ui,
+                                            16.0,
+                                            "close tab",
+                                            crate::icons::close_x,
+                                        )
+                                        .clicked()
+                                        {
+                                            close_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                        if crate::icons::icon_button(ui, 20.0, "open file", |p, r, c| {
+                            crate::icons::plus(p, r, c)
+                        })
+                        .clicked()
+                            && let Some(path) =
+                                rfd::FileDialog::new().set_directory(workdir).pick_file()
+                        {
+                            self.open_file(path);
+                            tab_switched = true;
+                        }
+                    });
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if run_button(ui).clicked() {
+                    self.want_run = true;
                 }
-                if ui.small_button("x").clicked() {
-                    close_idx = Some(idx);
-                }
-            }
-            if self.tabs.is_empty() {
-                let _ = ui.selectable_label(true, "no file — double-click in Explorer");
-            } else if ui.small_button("+").clicked() {
-                // no-op: open via explorer
-            }
+            });
             if let Some(idx) = close_idx {
                 self.tabs.remove(idx);
                 if self.active >= self.tabs.len() && !self.tabs.is_empty() {
@@ -402,18 +800,7 @@ impl Editor {
         ui.separator();
 
         if let Some(err) = &self.error {
-            ui.colored_label(egui::Color32::from_rgb(0xE0, 0x6C, 0x75), err);
-        }
-
-        if self.tabs.is_empty() {
-            self.find_open = false;
-            egui::ScrollArea::both()
-                .id_salt("snor_editor_empty")
-                .show(ui, |ui| {
-                    ui.monospace("// open a file from Explorer to edit.");
-                    ui.monospace("// tabs + tree-sitter highlight + Ctrl+S to save.");
-                });
-            return;
+            ui.colored_label(crate::theme::danger(), err);
         }
 
         if ui.input_mut(|i| {
@@ -526,36 +913,112 @@ impl Editor {
         };
         let lang = buf.lang.clone();
         let editable = !buf.too_large;
+        let line_count = buf.line_count();
         let editor_id = ui.make_persistent_id("snor_editor_text");
         let mut text_changed = false;
-        egui::ScrollArea::both()
-            .id_salt("snor_editor_text")
+        // Gutter + code share one vertical scroll so numbers stay glued to
+        // rows; the code scrolls horizontally on its own. Wrapping is off
+        // (one buffer line == one visual row) so the gutter can't drift.
+        egui::ScrollArea::vertical()
+            .id_salt("snor_editor_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let mut job = crate::syntax::ts_job(text.as_str(), &lang)
-                        .unwrap_or_else(|| highlight_job(text.as_str(), &lang));
-                    job.wrap.max_width = wrap_width;
-                    ui.fonts_mut(|f| f.layout_job(job))
-                };
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut buf.text)
-                        .id(editor_id)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .frame(egui::Frame::NONE)
-                        .layouter(&mut layouter)
-                        .interactive(editable),
-                );
-                if resp.changed() {
-                    buf.dirty = true;
-                    buf.refresh_lines();
-                    text_changed = true;
-                }
+                ui.horizontal_top(|ui| {
+                    if line_count <= 6000 {
+                        // Must be an explicit vertical layout: `ui.scope` would
+                        // inherit the enclosing `horizontal_top`, and the whole
+                        // gutter would run off to the right, taking the code
+                        // with it.
+                        ui.scope_builder(
+                            egui::UiBuilder::new().layout(egui::Layout::top_down(
+                                egui::Align::LEFT,
+                            )),
+                            |ui| {
+                                let mono = egui::FontId::monospace(13.0);
+                                // The gutter has to advance in step with the
+                                // code, whose rows are forced to CODE_LINE_H.
+                                // A label's own height comes from the font, so
+                                // the difference goes into the item spacing.
+                                let row = ui.ctx().fonts_mut(|f| f.row_height(&mono));
+                                ui.style_mut().spacing.item_spacing =
+                                    egui::vec2(0.0, (CODE_LINE_H - row).max(0.0));
+                                for n in 1..=line_count {
+                                    ui.label(
+                                        egui::RichText::new(format!("{n:>4} "))
+                                            .font(mono.clone())
+                                            .color(crate::theme::faint()),
+                                    );
+                                }
+                            },
+                        );
+                        ui.separator();
+                    }
+                    egui::ScrollArea::horizontal()
+                        .id_salt("snor_editor_hscroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut layouter =
+                                |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                                    let mut job = crate::syntax::ts_job(text.as_str(), &lang)
+                                        .unwrap_or_else(|| {
+                                            highlight_job(text.as_str(), &lang)
+                                        });
+                                    job.wrap.max_width = f32::INFINITY;
+                                    // The reference sets 27.5px between code
+                                    // lines against a 17px ink height, i.e. a
+                                    // leading of about 1.6x. egui's default is
+                                    // nearer 1.2x, which reads cramped beside
+                                    // it. Set per section because that is where
+                                    // the layout actually reads it from.
+                                    for section in &mut job.sections {
+                                        section.format.line_height = Some(CODE_LINE_H);
+                                    }
+                                    ui.fonts_mut(|f| f.layout_job(job))
+                                };
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut buf.text)
+                                    .id(editor_id)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .layouter(&mut layouter)
+                                    .interactive(editable),
+                            );
+                            if resp.changed() {
+                                buf.dirty = true;
+                                buf.refresh_lines();
+                                text_changed = true;
+                            }
+                        });
+                });
             });
+        // Cursor readout for the status bar (char offset -> line/col).
+        let target = egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id)
+            .and_then(|state| state.cursor.char_range())
+            .map(|range| range.primary.index.0)
+            .unwrap_or(0);
+        let (line, col) = {
+            let mut line = 1;
+            let mut col = 1;
+            for (n, ch) in buf.text.chars().enumerate() {
+                if n >= target {
+                    break;
+                }
+                if ch == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+            }
+            (line, col)
+        };
         if text_changed && self.find_open {
             self.recompute_find();
         }
+        self.cursor_line = line;
+        self.cursor_col = col;
     }
 }
 
@@ -588,5 +1051,27 @@ mod tests {
         assert_eq!(find_line_matches(text, "alpha"), vec![0, 2]);
         assert_eq!(find_line_matches(text, "zzz"), Vec::<usize>::new());
         assert_eq!(find_line_matches(text, ""), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn highlight_unicode_does_not_panic() {
+        // Regression: old byte-wise highlighter sliced mid-char and panicked
+        // on .md files (README has an em-dash). Must survive multi-byte text.
+        let text = "# title — with em-dash\ncafé \"naïve 🎉\" '#hash' // cömment\nlet x = 123;\nemoji 🎉 test — ok\n";
+        for lang in ["md", "rust", "toml", "txt", "py", "js"] {
+            let job = highlight_job(text, lang);
+            assert!(!job.sections.is_empty(), "empty job for {lang}");
+        }
+        // The real project README previously crashed the app on click.
+        let readme = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
+        if let Ok(contents) = std::fs::read_to_string(&readme) {
+            let _ = highlight_job(&contents, "md");
+            let _ = crate::syntax::ts_job(&contents, "md")
+                .unwrap_or_else(|| highlight_job(&contents, "md"));
+        }
+        // Opening it as a buffer must not error either.
+        let mut ed = Editor::new();
+        ed.open_file(readme);
+        assert!(ed.error.is_none(), "open README failed: {:?}", ed.error);
     }
 }
