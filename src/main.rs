@@ -4,6 +4,8 @@
 use eframe::egui;
 
 mod app;
+mod brightness;
+mod dim;
 mod editor;
 mod file_tree;
 mod fonts;
@@ -12,6 +14,7 @@ mod mascot;
 mod syntax;
 mod terminal;
 mod theme;
+mod widgets;
 
 fn main() -> anyhow::Result<()> {
     let native_options = eframe::NativeOptions {
