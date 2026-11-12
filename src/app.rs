@@ -6,7 +6,8 @@ use crate::editor::Editor;
 use crate::file_tree::FileTree;
 use crate::git;
 use crate::icons;
-use crate::terminal::Terminal;
+use crate::settings::Settings;
+use crate::terminal::{ShellKind, Terminal};
 use crate::theme;
 
 /// Height of the editor/terminal divider's grab band.
@@ -52,6 +53,39 @@ fn fit_to_monitor(monitor: egui::Vec2, want: egui::Vec2) -> (egui::Vec2, egui::P
     let size = egui::vec2(want.x.min(monitor.x.max(1.0)), want.y.min(usable_h));
     let pos = egui::pos2((monitor.x - size.x) * 0.5, (usable_h - size.y) * 0.5);
     (size, pos)
+}
+
+/// What the app should do about a folder at startup.
+#[derive(Clone, PartialEq, Debug)]
+enum Startup {
+    /// The remembered folder is still a directory: reopen it.
+    Folder(PathBuf),
+    /// A folder was remembered but is not there any more — moved, deleted,
+    /// renamed, or on a drive that is not mounted. Ask, and say which one.
+    Missing(PathBuf),
+    /// Nothing has ever been opened, or the key was cleared by hand.
+    FirstRun,
+}
+
+/// Resolve the remembered folder into a startup decision.
+///
+/// This used to be `std::env::current_dir()`, and replacing it *is* the fix.
+/// The working directory is a property of how the process happened to be
+/// started, not of the user's work: a developer double-clicking `snor.exe` out
+/// of a build tree got that tree as their workspace, and an installed user
+/// launched by the installer got the install folder. Worse, `FileTree` watches
+/// its root recursively, so the first case also meant watching a whole build
+/// tree. The remembered folder is the only answer available that is about the
+/// user.
+///
+/// Pure, so every branch is testable without a window, a settings file, or a
+/// directory that has to exist beforehand.
+fn resolve_workspace(saved: Option<&std::path::Path>) -> Startup {
+    match saved {
+        Some(path) if path.is_dir() => Startup::Folder(path.to_path_buf()),
+        Some(path) => Startup::Missing(path.to_path_buf()),
+        None => Startup::FirstRun,
+    }
 }
 
 // --- Chrome heights ----------------------------------------------------
@@ -133,6 +167,27 @@ const RESIZE_BAND: f32 = 5.0;
 
 pub struct SnorApp {
     tree: FileTree,
+    /// The folder the user opened, and the only one that is remembered.
+    ///
+    /// `None` is the first-run state: the centre of the window is an
+    /// invitation to pick one and the explorer is not drawn at all.
+    ///
+    /// Deliberately *not* `tree.root`. That is the explorer's live root, which
+    /// the focused terminal re-roots on purpose (see
+    /// [`SnorApp::sync_context_root`]), so it says where the app is looking
+    /// right now — not what the user chose, and not what should come back.
+    folder: Option<PathBuf>,
+    /// A remembered folder that was not a directory at startup, kept so the
+    /// first-run screen can name the one it is asking about instead of asking
+    /// a question it cannot explain.
+    lost_folder: Option<PathBuf>,
+    /// The directory this process was started in, read once at startup.
+    ///
+    /// A fallback for *commands* only — see [`SnorApp::workdir`]. Captured
+    /// rather than re-read because a `cwd` is a property of how the process was
+    /// started, and the one thing this change exists to stop is treating it as
+    /// a statement about the user's work.
+    start_cwd: PathBuf,
     editor: Editor,
     terminal: Terminal,
     /// Dim Mode: lowers the display backlight while agents keep running.
@@ -189,19 +244,73 @@ pub struct SnorApp {
     /// The user has answered the box and the close may proceed. Without it the
     /// next frame would cancel the very close it just asked for.
     allow_close: bool,
+    /// The user's settings, as loaded and as last written. Owned here because
+    /// this is the one place every setting can be applied from: the terminal,
+    /// the editor, the tree and the dim backend are all fields of this struct.
+    settings: Settings,
+    /// The settings panel is up.
+    settings_open: bool,
+    /// Something in the panel moved and the file has not caught up yet. Flushed
+    /// once the pointer is off whatever was being dragged — see [`SnorApp::ui`].
+    settings_dirty: bool,
+    /// The UI scale moved, so the window has to be re-fitted to the monitor.
+    ///
+    /// Deferred to the same moment the file is written, on purpose: a scale
+    /// change re-sizes the logical window, and re-placing it on every frame of
+    /// a slider drag would make the window jump under the hand that is
+    /// dragging.
+    refit_pending: bool,
+    /// A failed write, shown in the panel so a toggle that will not persist
+    /// says so instead of looking like it worked.
+    settings_error: Option<String>,
 }
 
 impl SnorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::apply_dark(&cc.egui_ctx);
-        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let tree = FileTree::new(root);
+        // Load before anything is built, so each component is born at the size
+        // or shell the user chose rather than being corrected on frame one — a
+        // grid that resized under the first prompt would look like a bug.
+        let settings = Settings::load();
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
+        let start_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // The remembered folder, or the invitation to pick one. See
+        // `resolve_workspace` for why this is not the working directory.
+        let (folder, lost_folder) = match resolve_workspace(settings.last_folder.as_deref()) {
+            Startup::Folder(path) => (Some(path), None),
+            Startup::Missing(path) => (None, Some(path)),
+            Startup::FirstRun => (None, None),
+        };
+        // No folder means no tree at all: nothing listed and, deliberately,
+        // nothing watched (`FileTree::empty`). A placeholder root here would be
+        // watching a directory the window is not showing.
+        let mut tree = match &folder {
+            Some(root) => FileTree::new(root.clone()),
+            None => FileTree::empty(),
+        };
+        tree.set_show_hidden(settings.show_hidden);
+        let mut editor = Editor::new();
+        editor.set_font_size(settings.editor_font);
+        let mut terminal = Terminal::new();
+        terminal.set_shell(settings.shell);
+        terminal.set_font_size(settings.terminal_font);
+        terminal.set_scrollback(settings.scrollback);
+        let mut dim = DimManager::new();
+        dim.set_dim_level(settings.dim_level);
         Self {
             tree,
-            editor: Editor::new(),
-            terminal: Terminal::new(),
-            dim: DimManager::new(),
+            folder,
+            lost_folder,
+            start_cwd,
+            editor,
+            terminal,
+            dim,
+            settings,
+            settings_open: false,
+            settings_dirty: false,
+            refit_pending: false,
+            settings_error: None,
             flow: false,
             show_explorer: true,
             tree_w: TREE_DEFAULT_W,
@@ -229,6 +338,63 @@ impl SnorApp {
     /// folder dialog, or auto context switching onto a terminal opened
     /// elsewhere — has to re-read immediately, or the bar spends a moment
     /// claiming the previous project's branch.
+    /// Adopt a folder the user picked: point the tree at it, show the panel,
+    /// and remember it.
+    fn set_folder(&mut self, dir: PathBuf) {
+        self.folder = Some(dir.clone());
+        self.lost_folder = None;
+        self.tree.set_root(dir.clone());
+        // A user who has just chosen a folder wants to see it. This is also why
+        // the flag is not merely left alone: `Ctrl+B` hides the explorer, and
+        // opening a folder from the first-run screen has to bring it back or
+        // the choice looks like it did nothing.
+        self.show_explorer = true;
+        // Written by the existing flush rather than here: a folder is a discrete
+        // event, and `settings_dirty` is cleared once the pointer is off
+        // whatever moved — which a folder dialog is, by the time this returns.
+        self.settings.last_folder = Some(dir);
+        self.settings_dirty = true;
+    }
+
+    /// Ask for a folder. The one funnel for every entry point — the explorer's
+    /// header button, the first-run screen, and anything added later — so that
+    /// "opening a folder" means the same thing everywhere: the tree moves, the
+    /// panel appears, and the choice is remembered for next time.
+    fn open_folder(&mut self) {
+        // Copied out rather than borrowed through the call: the `FileDialog`
+        // temporary would otherwise live to the end of the `if let` and keep
+        // `&self` borrowed across `set_folder`.
+        let start = self.workdir().to_path_buf();
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_directory(start)
+            .pick_folder()
+        {
+            self.set_folder(dir);
+        }
+    }
+
+    /// Where a shell, a dialog or the Run button starts: the folder when there
+    /// is one, and the launch directory when there is not.
+    ///
+    /// That fallback is right for a *command* — a shell has to start somewhere,
+    /// and the install folder is a perfectly good somewhere — and it is exactly
+    /// why it must never reach the explorer. "A sensible directory to run a
+    /// command in" and "the user's project" are different questions, and
+    /// conflating them is what this change is about.
+    ///
+    /// Owned rather than borrowed, which is not a style choice: a `&PathBuf`
+    /// taken from `self` cannot coexist with the mutable borrow of the field
+    /// being called on (`self.terminal.reveal(self.workdir())` is E0502 — the
+    /// receiver's borrow of `self.terminal` and the argument's borrow of all of
+    /// `self` overlap, and two-phase borrows do not rescue it). The old code got
+    /// away with `&self.tree.root` only because two *disjoint fields* can be
+    /// borrowed at once, and a method call is not a field.
+    ///
+    /// One `PathBuf` clone per action, and one per frame for the two panes that
+    /// always draw — nothing next to the copy a single pty spawn costs.
+    fn workdir(&self) -> PathBuf {
+        self.folder.clone().unwrap_or_else(|| self.start_cwd.clone())
+    }
     fn poll_branch(&mut self) {
         const POLL: std::time::Duration = std::time::Duration::from_secs(2);
         let due = self.branch_root != self.tree.root
@@ -349,6 +515,189 @@ impl SnorApp {
         let (fitted, pos) = fit_to_monitor(monitor, size);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fitted));
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+    }
+
+    /// Push the settings at the things they configure. The file is not written
+    /// here; [`SnorApp::ui`] flushes it once the pointer is off the control.
+    ///
+    /// Re-applies everything rather than diffing each row: every setter here is
+    /// idempotent, so one pass is both the simplest and the cheapest correct
+    /// answer, and it cannot leave a row applied and another forgotten.
+    ///
+    /// The grid face and the shell are read *from* the terminal rather than
+    /// written to it. `Ctrl+wheel` changes the face and the tab strip's own
+    /// menu changes the shell, both without touching the panel; the panel's own
+    /// controls push their changes straight at the terminal. Reading back is
+    /// what stops a change on any other row from silently reverting either, and
+    /// it is what makes the wheel's size and the chosen shell the ones that
+    /// persist.
+    fn settings_changed(&mut self, ui: &egui::Ui) {
+        self.settings.terminal_font = self.terminal.font_size();
+        self.settings.shell = self.terminal.shell();
+        self.settings = self.settings.clone().clamped();
+        self.terminal.set_scrollback(self.settings.scrollback);
+        self.editor.set_font_size(self.settings.editor_font);
+        self.tree.set_show_hidden(self.settings.show_hidden);
+        self.dim.set_dim_level(self.settings.dim_level);
+        self.dim.reapply(crate::brightness::set_brightness);
+        // Only when it actually moved. `set_zoom_factor` is the app-wide point
+        // scale, so rewriting it every frame would fight anything else that
+        // touched it, and re-centre the window each time.
+        if (ui.ctx().zoom_factor() - self.settings.ui_scale).abs() > 0.001 {
+            ui.ctx().set_zoom_factor(self.settings.ui_scale);
+            // The logical window is a different size now, so the one-shot
+            // placement has to run again or a grown window hangs off the screen
+            // it was fitted to. Deferred: see [`SnorApp::refit_pending`].
+            self.refit_pending = true;
+        }
+        self.settings_dirty = true;
+    }
+
+    /// The settings panel.
+    ///
+    /// A modal window rather than a page: Snor has no navigation, and every
+    /// knob here is one scalar. Each control takes effect as it is touched, so
+    /// there is no separate Apply that could be missed and no state where the
+    /// panel and the app disagree.
+    ///
+    /// The knob that cannot be live is labelled rather than hidden: a parser's
+    /// scrollback is fixed when the `vt100::Parser` is built, so the row says
+    /// "next shell" instead of pretending to resize a session already on
+    /// screen.
+    fn settings_window(&mut self, ui: &egui::Ui) {
+        if !self.settings_open {
+            return;
+        }
+        let shells: Vec<ShellKind> = self.terminal.installed_shells().to_vec();
+        let mut changed = false;
+        let mut open = true;
+        // White title: a plain string would render in the theme's dark default
+        // label ink and vanish against the green bar (see `theme::apply_dark`).
+        egui::Window::new(egui::RichText::new("Settings").color(egui::Color32::WHITE))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                let hint = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(egui::RichText::new(text).small().color(theme::dim_text()));
+                };
+
+                // Plain labels would render in the theme's dark default ink and
+                // vanish on the dark fill, so every row label carries `theme::text()`.
+                let row = |text: &str| egui::RichText::new(text).color(theme::text());
+                ui.label(egui::RichText::new("Terminal").size(12.5).color(theme::accent()));
+                ui.horizontal(|ui| {
+                    ui.label(row("shell"));
+                    let current = self.settings.shell;
+                    egui::ComboBox::from_id_salt("snor_settings_shell")
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            // The installed shells, plus whatever the file
+                            // already names. A shell chosen on another machine
+                            // has to stay selectable rather than silently
+                            // reverting because it is not installed here.
+                            let mut shown = shells.clone();
+                            if !shown.contains(&current) {
+                                shown.push(current);
+                            }
+                            for shell in shown {
+                                if ui.selectable_label(shell == current, shell.label()).clicked() {
+                                    self.settings.shell = shell;
+                                    // Pushed straight at the terminal, like the
+                                    // font slider: the terminal is the truth
+                                    // `settings_changed` reads back.
+                                    self.terminal.set_shell(shell);
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+                let font = ui.add(
+                    egui::Slider::new(
+                        &mut self.settings.terminal_font,
+                        crate::settings::TERMINAL_FONT_MIN..=crate::settings::TERMINAL_FONT_MAX,
+                    )
+                    .text(row("font size")),
+                );
+                if font.changed() {
+                    // Straight at the terminal too, so the grid redraws while
+                    // the slider is still moving. `settings_changed` reads this
+                    // value back out of the terminal afterwards.
+                    self.terminal.set_font_size(self.settings.terminal_font);
+                    changed = true;
+                }
+                changed |= ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.settings.scrollback,
+                            crate::settings::SCROLLBACK_MIN..=crate::settings::SCROLLBACK_MAX,
+                        )
+                        .text(row("scrollback rows")),
+                    )
+                    .changed();
+                hint(
+                    ui,
+                    "scrollback applies to the next shell; a live session keeps the history it was built with.",
+                );
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Editor").size(12.5).color(theme::accent()));
+                changed |= ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.settings.editor_font,
+                            crate::settings::EDITOR_FONT_MIN..=crate::settings::EDITOR_FONT_MAX,
+                        )
+                        .text(row("font size")),
+                    )
+                    .changed();
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Explorer").size(12.5).color(theme::accent()));
+                changed |= ui
+                    .checkbox(&mut self.settings.show_hidden, "show hidden files")
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut self.settings.follow_terminal,
+                        "follow the focused terminal's folder",
+                    )
+                    .changed();
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Window").size(12.5).color(theme::accent()));
+                changed |= ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.settings.ui_scale,
+                            crate::settings::UI_SCALE_MIN..=crate::settings::UI_SCALE_MAX,
+                        )
+                        .text(row("ui scale")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.settings.dim_level, 1..=100).text(row("dim level")))
+                    .changed();
+                hint(ui, "Dim Mode dims to this percent (Ctrl+Shift+D).");
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(Settings::path().display().to_string())
+                        .small()
+                        .color(theme::faint()),
+                );
+                if let Some(err) = &self.settings_error {
+                    ui.label(egui::RichText::new(err).small().color(theme::danger()));
+                }
+            });
+        if !open {
+            self.settings_open = false;
+        }
+        if changed {
+            self.settings_changed(ui);
+        }
     }
 
     fn title_bar(&mut self, ui: &mut egui::Ui) {
@@ -749,11 +1098,27 @@ impl SnorApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Right-to-left, so the first thing added lands furthest
-                        // right: the toggle goes in first to sit where the
-                        // reference's own status-bar icon does, with the readouts
-                        // marching away to its left. An icon rather than a
-                        // `small_button` — a filled pill among flat text was the
-                        // same "bolted on" problem as the old open-folder button.
+                        // right. That slot is the settings gear the reference
+                        // mock drew there and Snor filled with the terminal
+                        // toggle because it had nothing else to put in it; the
+                        // gear takes it back, with the toggle just inside.
+                        if icons::icon_button(ui, 20.0, "settings", |p, r, c| {
+                            icons::gear(p, r.shrink(3.0), c)
+                        })
+                        .clicked()
+                        {
+                            // Opening is where the stored face is reconciled
+                            // with the live one: `Ctrl+wheel` changes the grid
+                            // without telling the panel, so the slider has to
+                            // start from what is actually on screen.
+                            self.settings.terminal_font = self.terminal.font_size();
+                            self.settings_error = None;
+                            self.settings_open = true;
+                        }
+                        ui.add_space(STATUS_GAP);
+                        // An icon rather than a `small_button` — a filled pill
+                        // among flat text was the same "bolted on" problem as
+                        // the old open-folder button.
                         let open = !self.terminal.hidden;
                         if icons::icon_button(ui, 20.0, "toggle terminal (Ctrl+Tab)", |p, r, c| {
                             icons::panel_bottom(p, r.shrink(4.0), c, open)
@@ -764,7 +1129,8 @@ impl SnorApp {
                             // entirely, so un-hiding has to ask for a shell rather
                             // than just flipping a flag.
                             if self.terminal.hidden {
-                                self.terminal.reveal(&self.tree.root);
+                                let workdir = self.workdir();
+                                self.terminal.reveal(&workdir);
                             } else {
                                 self.terminal.hidden = true;
                             }
@@ -835,6 +1201,115 @@ impl SnorApp {
     /// requested, so a short editor used to collapse the column and leave the
     /// divider stranded at the top — dragging it changed the terminal height
     /// while the divider itself never moved.
+    /// What the window shows until a folder has been chosen.
+    ///
+    /// The shell stays. An agent-driven workspace is useless without a way to
+    /// run things, and someone who has not picked a folder yet can still be
+    /// typing. Everything else gives way — the editor, the explorer — because a
+    /// tree of one folder and a prompt to pick a folder are two answers to the
+    /// same question and only one of them is true.
+    ///
+    /// Laid out like the editor's empty state (a third down, one reserved rect
+    /// for the button row, the shared prompt buttons) because it is the same
+    /// screen asking a different question, and two layouts for one position is
+    /// how they drift apart.
+    fn first_run(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::both()
+            .id_salt("snor_first_run")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    // Roughly a third down, which reads as centred without
+                    // needing the content's measured height.
+                    ui.add_space((ui.available_height() * 0.3).max(24.0));
+
+                    let (glyph, _) =
+                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    if ui.is_rect_visible(glyph) {
+                        crate::icons::folder_open(
+                            &ui.painter_at(glyph),
+                            egui::Rect::from_center_size(glyph.center(), egui::vec2(30.0, 26.0)),
+                            theme::faint(),
+                        );
+                    }
+
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("Open a folder")
+                            .size(17.0)
+                            .family(theme::medium())
+                            .color(theme::text()),
+                    );
+                    ui.add_space(8.0);
+                    // Two different situations, so two different explanations. A
+                    // first run has nothing to explain; a lost folder is only
+                    // confusing if the app does not say which one went missing.
+                    match &self.lost_folder {
+                        Some(path) => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "The folder Snor remembered is not there any more.",
+                                )
+                                .size(12.5)
+                                .color(theme::dim_text()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(path.display().to_string())
+                                    .size(12.0)
+                                    .color(theme::faint()),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pick the project you want to work in. Snor will open the same \
+                                     one next time.",
+                                )
+                                .size(12.5)
+                                .color(theme::dim_text()),
+                            );
+                        }
+                    }
+                    ui.add_space(22.0);
+
+                    let gap = 10.0;
+                    let w_folder = crate::widgets::prompt_button_width(ui, "Open Folder…");
+                    let w_file = crate::widgets::prompt_button_width(ui, "Open a file instead…");
+                    let h = crate::widgets::prompt_button_height(ui);
+                    let (row, _) = ui.allocate_exact_size(
+                        egui::vec2(w_folder + gap + w_file, h),
+                        egui::Sense::hover(),
+                    );
+                    let folder_rect = egui::Rect::from_min_size(row.min, egui::vec2(w_folder, h));
+                    let file_rect = egui::Rect::from_min_size(
+                        egui::pos2(row.min.x + w_folder + gap, row.min.y),
+                        egui::vec2(w_file, h),
+                    );
+                    if crate::widgets::prompt_button_at(ui, folder_rect, "Open Folder…", true)
+                        .clicked()
+                    {
+                        self.open_folder();
+                    }
+                    if crate::widgets::prompt_button_at(ui, file_rect, "Open a file instead…", false)
+                        .clicked()
+                    {
+                        // A file is not a folder, and pretending otherwise would be
+                        // worse than saying so: the file opens, the tree stays
+                        // empty and nothing is remembered — so the next launch
+                        // asks again, which is the truth.
+                        let start = self.workdir().to_path_buf();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_directory(start)
+                            .pick_file()
+                        {
+                            self.editor.open_file(path);
+                        }
+                    }
+                });
+            });
+    }
+
     fn workspace(&mut self, ui: &mut egui::Ui) {
         if self.flow {
             self.flow_workspace(ui);
@@ -844,6 +1319,9 @@ impl SnorApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             let column = ui.available_rect_before_wrap();
+            // One read of the working directory for the whole column: the two
+            // panes below both need it, and reading it per pane is a clone each.
+            let workdir = self.workdir();
             // No quote rail. The reference parks two aphorisms in a 147pt
             // column down the right-hand edge, but a whole column of chrome
             // for decoration is not worth the horizontal space an editor
@@ -896,7 +1374,15 @@ impl SnorApp {
                     egui::UiBuilder::new()
                         .max_rect(editor_rect)
                         .layout(top_down),
-                    |ui| self.editor.ui(ui, &self.tree.root),
+                    |ui| {
+                        // With no folder there is no editor inviting anyone into
+                        // an empty tab strip; the first-run screen replaces it.
+                        if self.folder.is_some() {
+                            self.editor.ui(ui, &workdir);
+                        } else {
+                            self.first_run(ui);
+                        }
+                    },
                 );
             }
             if show_term {
@@ -907,7 +1393,7 @@ impl SnorApp {
                     .rect_filled(term_rect, 0.0, theme::surface_recessed());
                 ui.scope_builder(
                     egui::UiBuilder::new().max_rect(term_rect).layout(top_down),
-                    |ui| self.terminal.ui(ui, &self.tree.root),
+                    |ui| self.terminal.ui(ui, &workdir),
                 );
             }
         });
@@ -955,8 +1441,8 @@ impl SnorApp {
     /// sits untouched in `self`, so leaving restores the exact arrangement.
     fn flow_workspace(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            let root = self.tree.root.clone();
-            self.terminal.flow_ui(ui, &root);
+            let workdir = self.workdir();
+            self.terminal.flow_ui(ui, &workdir);
         });
     }
 
@@ -970,8 +1456,8 @@ impl SnorApp {
 
     fn enter_flow(&mut self) {
         self.flow = true;
-        let root = self.tree.root.clone();
-        self.terminal.flow_enter(&root);
+        let workdir = self.workdir();
+        self.terminal.flow_enter(&workdir);
     }
 
     fn exit_flow(&mut self) {
@@ -1004,6 +1490,22 @@ impl SnorApp {
     /// it. Following a `cd` needs OSC 7 emitted by the shell and parsed in
     /// `terminal.rs`, which PowerShell does not do by default.
     fn sync_context_root(&mut self) {
+        // The setting is honoured here rather than by not drawing the explorer:
+        // the tree still follows a manual re-root from the header's dialog, and
+        // a user who turned this off is asking for the folder *they* picked to
+        // stay put while focus moves between shells.
+        if !self.settings.follow_terminal {
+            return;
+        }
+        // No folder means there is nothing to follow *to*. The first-run screen
+        // is the answer, and a shell spawning in the launch directory must not
+        // silently replace it with a tree of wherever the process was started —
+        // which is the bug this whole change is about, arriving by another
+        // door: `context_session` reports the first session on the first frame,
+        // so without this guard the welcome screen would last one frame.
+        if self.folder.is_none() {
+            return;
+        }
         let Some((id, cwd)) = self.terminal.context_session(self.flow) else {
             return;
         };
@@ -1070,7 +1572,8 @@ impl eframe::App for SnorApp {
             self.editor.open_file(opened);
         }
         if std::mem::take(&mut self.editor.want_run) {
-            self.terminal.send_line("cargo run", &self.tree.root);
+            let workdir = self.workdir();
+            self.terminal.send_line("cargo run", &workdir);
         }
         // The empty editor's two actions. The editor has no handle on the file
         // tree, so it raises a flag and the shell does the work. Both reveal
@@ -1107,7 +1610,8 @@ impl eframe::App for SnorApp {
             // tab takes the whole section away, and this brings it back with a
             // fresh shell rather than an empty strip.
             if self.terminal.hidden {
-                self.terminal.reveal(&self.tree.root);
+                let workdir = self.workdir();
+                self.terminal.reveal(&workdir);
             } else {
                 self.terminal.hidden = true;
             }
@@ -1221,8 +1725,8 @@ impl eframe::App for SnorApp {
             ))
         }) {
             self.enter_flow();
-            let root = self.tree.root.clone();
-            self.terminal.flow_add_pane(&root);
+            let workdir = self.workdir();
+            self.terminal.flow_add_pane(&workdir);
         }
         if ui.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -1231,8 +1735,8 @@ impl eframe::App for SnorApp {
             ))
         }) {
             self.enter_flow();
-            let root = self.tree.root.clone();
-            self.terminal.flow_add_pane(&root);
+            let workdir = self.workdir();
+            self.terminal.flow_add_pane(&workdir);
         }
         // New terminal pane. Flow-only: normal mode already grows shells
         // through the tab strip's `+`, and this must not invent a second
@@ -1245,8 +1749,8 @@ impl eframe::App for SnorApp {
                 ))
             })
         {
-            let root = self.tree.root.clone();
-            self.terminal.flow_add_pane(&root);
+            let workdir = self.workdir();
+            self.terminal.flow_add_pane(&workdir);
         }
         // Close the focused pane. Flow-only: outside Flow Mode Ctrl+W-family
         // chords belong to shells and the editor, not to us.
@@ -1318,18 +1822,22 @@ impl eframe::App for SnorApp {
         // explorer, which is what the divider crossing it would look like.
         self.status_bar(ui);
 
-        if self.tree.take_open_request()
-            && let Some(dir) = rfd::FileDialog::new()
-                .set_directory(&self.tree.root)
-                .pick_folder()
-        {
-            self.tree.set_root(dir);
+        // The header's folder button, through the one funnel — so a folder
+        // opened from here is remembered exactly like one opened from the
+        // first-run screen, and there is no second path that can forget.
+        if self.tree.take_open_request() {
+            self.open_folder();
         }
 
         let mut panel_rect = None;
         // The explorer hides with everything else in Flow Mode; the flag
         // and width are left alone so the panel returns exactly as it was.
-        if self.show_explorer && !self.flow {
+        //
+        // And it is hidden outright while no folder is open: a tree with no
+        // root has nothing to say, and the first-run screen in the centre owns
+        // the question. `Ctrl+B` still moves the flag, so the panel comes back
+        // at its old width the moment a folder is opened.
+        if self.show_explorer && !self.flow && self.folder.is_some() {
             let panel = egui::Panel::left("snor_tree")
                 .exact_size(self.tree_w)
                 .resizable(false)
@@ -1351,6 +1859,32 @@ impl eframe::App for SnorApp {
 
         if let Some(rect) = panel_rect {
             self.tree_grip(ui, rect);
+        }
+
+        // Above every panel, below the window's own edge and the dim badge.
+        self.settings_window(ui);
+
+        // Write the file once the hand is off the control. A write per frame of
+        // a drag would be sixty files a second for a value the user has not
+        // settled on yet, and a slider that is still moving has no final value
+        // to store. The deferred window re-fit rides along with it, for the
+        // same reason: both want a value the user has stopped changing.
+        // The tab strip's own shell menu changes the shell without the panel,
+        // so pick that up too: the file should record whichever shell the user
+        // last chose, not whichever control they happened to choose it in.
+        if self.settings.shell != self.terminal.shell() {
+            self.settings.shell = self.terminal.shell();
+            self.settings_dirty = true;
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            if self.refit_pending {
+                self.window_fitted = false;
+                self.refit_pending = false;
+            }
+            if self.settings_dirty {
+                self.settings_error = self.settings.save().err();
+                self.settings_dirty = false;
+            }
         }
 
         // After every panel: the resize bands own the outermost points of the
@@ -1388,12 +1922,55 @@ impl Drop for SnorApp {
         // Best effort by design: shutdown must never panic or hang waiting
         // on display control, and terminals are reaped by their own `Drop`.
         self.dim.restore_on_exit(crate::brightness::set_brightness);
+        // The grid face as it actually stands. `Ctrl+wheel` changes it without
+        // the panel, so this is the one setting whose last value is only known
+        // at exit; every other one is already written when it is touched.
+        self.settings.terminal_font = self.terminal.font_size();
+        let _ = self.settings.save();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real directory for a test that needs one to exist, named after the
+    /// process so two runs (or two crates) cannot collide on it.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("snor-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// The whole point of the change, in one assertion: a folder the user
+    /// picked comes back on the next launch.
+    #[test]
+    fn a_folder_that_is_still_there_is_reopened() {
+        let dir = temp_dir("resolve-present");
+        assert_eq!(
+            resolve_workspace(Some(&dir)),
+            Startup::Folder(dir.clone())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moved, deleted, or on a drive that is not mounted. Ask again, and the
+    /// first-run screen names the one it is asking about.
+    #[test]
+    fn a_remembered_folder_that_is_gone_asks_again_by_name() {
+        let gone = std::env::temp_dir().join("snor-app-no-such-folder");
+        let _ = std::fs::remove_dir_all(&gone);
+        assert_eq!(resolve_workspace(Some(&gone)), Startup::Missing(gone));
+    }
+
+    /// A first run asks. It must *not* fall back to the working directory:
+    /// that fallback is what put a developer's build tree, and an installed
+    /// user's install folder, on screen as "the workspace".
+    #[test]
+    fn a_first_run_asks_rather_than_guessing_a_directory() {
+        assert_eq!(resolve_workspace(None), Startup::FirstRun);
+    }
 
     /// The live numbers this was written against: a 1920x1080 monitor at 125%
     /// is 1536x864 points, and the requested 1280x800 window lands at y=96

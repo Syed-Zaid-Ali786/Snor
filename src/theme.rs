@@ -23,6 +23,22 @@ pub fn apply_dark(ctx: &egui::Context) {
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x2D, 0x2B));
     visuals.widgets.noninteractive.bg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0x22, 0x2B, 0x29));
+    // Buttons (the shell picker, the sliders' value boxes) are painted from
+    // `weak_bg_fill`, whose dark defaults are neutral greys (#3C3C3C idle and
+    // friends) — the same family as the title bar's old #2D2D2D. Keep each
+    // state's button on its own green so no neutral mass survives.
+    visuals.widgets.noninteractive.weak_bg_fill = surface_body();
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0x1C, 0x25, 0x23);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x23, 0x2E, 0x2B);
+    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(0x2A, 0x36, 0x32);
+    // The settings `Window` title bar is painted from `widgets.open.weak_bg_fill`
+    // (see `egui::containers::window`), whose dark default is neutral grey
+    // #2D2D2D — the only neutral mass in this palette. Tint it to the selection
+    // green so the bar reads as part of the app.
+    visuals.widgets.open.weak_bg_fill = egui::Color32::from_rgb(0x25, 0x38, 0x2E);
+    // Same for the window's own outline: the dark default is neutral grey, so
+    // the settings frame gets the same green rather than a grey hairline.
+    visuals.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x25, 0x38, 0x2E));
     for w in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -101,23 +117,15 @@ pub fn tagline() -> egui::Color32 {
     egui::Color32::from_rgb(0x6C, 0x71, 0x6A)
 }
 
-/// Explorer footer caption. The reference's green (`#6E8670`) sits between
-/// [`faint`] and [`dim_text`], and is greener than either — it is the one
-/// place in the chrome where the accent leaks into text.
-pub fn moss() -> egui::Color32 {
-    egui::Color32::from_rgb(0x6E, 0x86, 0x70)
-}
-
 /// Ink for the explorer tree's glyphs — the folder, document and badge
-/// outlines, the disclosure chevrons — and for Snorri, the footer creature.
+/// outlines, the disclosure chevrons.
 ///
 /// Sampled from the reference at (208, 203, 189) on the folder's horizontal
 /// top edge, which is fully covered and therefore reports the true stroke
 /// colour. Diagonal strokes read ~16% dimmer than this in the mock
 /// ((175, 178, 171) on a chevron, (175, 171, 166) on a badge corner) — that
 /// is antialiasing spread over two pixels, not a second, darker ink, so
-/// everything in the tree uses this one colour. Snorri shares it so the
-/// creature reads as part of the chrome rather than a sticker pasted on.
+/// everything in the tree uses this one colour.
 pub fn glyph() -> egui::Color32 {
     egui::Color32::from_rgb(0xD0, 0xCB, 0xBD)
 }
@@ -253,20 +261,6 @@ mod tests {
             lum(accent()) > lum(on_accent()) + 80.0,
             "tab badge letter would not read"
         );
-    }
-
-    /// The footer caption is the one text colour that is greener than it is
-    /// grey. If that tilt is lost it stops reading as the accent's echo.
-    #[test]
-    fn footer_caption_keeps_its_green_tilt() {
-        let tilt = |c: egui::Color32| c.g() as i32 - c.r() as i32;
-        assert!(tilt(moss()) > tilt(dim_text()));
-        assert!(tilt(moss()) > tilt(faint()));
-        // ...but it still has to be dimmer than body text, or it shouts.
-        let lum =
-            |c: egui::Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-        assert!(lum(moss()) < lum(text()));
-        assert!(lum(moss()) > lum(faint()));
     }
 
     /// The pane seam has to out-read the ordinary hairline — that was the

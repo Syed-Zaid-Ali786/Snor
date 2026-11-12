@@ -105,32 +105,6 @@ const HEADER_RIGHT_PAD: f32 = 9.6;
 /// would leave it, with no rule in between to account for the difference.
 const TREE_TOP_GAP: f32 = 4.8;
 
-// --- Footer geometry ---------------------------------------------------
-//
-// Expressed as fractions of the explorer's width, measured off the reference
-// mock, so the block keeps the same proportions whether the panel is at its
-// 260pt default or dragged out to 520. In the reference the mascot's ink is
-// inset 50/332 of the panel and spans 124/332 of it, the caption shares the
-// mascot's left edge, and the caption's baseline sits 20/332 above the
-// status bar.
-//
-// The fractions were then calibrated against a screenshot of this app: the
-// reference is a raster mock, so its figures are ink extents, while ours are
-// layout boxes, and the two differ by the mascot's empty bottom band and the
-// caption font's descender space.
-/// Left inset of both the mascot and its caption.
-const FOOTER_PAD: f32 = 0.150;
-/// Width of the mascot block (the glyph fills it edge to edge).
-const FOOTER_MASCOT: f32 = 0.400;
-/// Gap below the caption, before the status bar. Larger than the reference's
-/// 6% because it is measured from the caption's *row* bottom rather than its
-/// ink, and the row carries the font's descender space.
-const FOOTER_BOTTOM_GAP: f32 = 0.094;
-/// Caption text size in points. Deliberately fixed rather than proportional:
-/// scaling it with the panel would look shouty, and at the default width this
-/// reproduces the reference's caption width almost exactly.
-const FOOTER_CAPTION_SIZE: f32 = 11.0;
-
 /// What the user did with an inline name field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InlineOutcome {
@@ -215,20 +189,6 @@ fn inline_name_field(
     InlineOutcome::Open
 }
 
-/// Height the footer will claim at the bottom of the panel.
-///
-/// The caller needs this *before* the footer is laid out, because the
-/// scrolling tree above it is sized against the remaining space and the
-/// footer is pinned to the bottom. The caption's row height comes from the
-/// live font metrics rather than a guessed multiplier, so the reservation
-/// stays exact if the font ever changes.
-fn footer_height(ui: &egui::Ui, panel_w: f32) -> f32 {
-    let caption = ui
-        .ctx()
-        .fonts_mut(|f| f.row_height(&egui::FontId::proportional(FOOTER_CAPTION_SIZE)));
-    FOOTER_BOTTOM_GAP * panel_w + caption + crate::mascot::height_for(FOOTER_MASCOT * panel_w)
-}
-
 /// Left edge of a node's chevron slot, relative to the row's left edge.
 /// Folders only; files skip this column.
 fn chevron_left(depth: usize) -> f32 {
@@ -283,7 +243,7 @@ pub struct FileNode {
     pub children: Vec<FileNode>,
 }
 
-fn build_nodes(dir: &Path, depth: usize) -> Vec<FileNode> {
+fn build_nodes(dir: &Path, depth: usize, show_hidden: bool) -> Vec<FileNode> {
     if depth > 8 {
         return Vec::new();
     }
@@ -301,10 +261,16 @@ fn build_nodes(dir: &Path, depth: usize) -> Vec<FileNode> {
         if should_skip(&name) {
             continue;
         }
+        // Dotfiles are hidden by default, but only that: the skip list above is
+        // a performance decision (it is what keeps a `target/` out) and stays
+        // skipped even when the user asks to see hidden entries.
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
         let path = entry.path();
         let is_dir = path.is_dir();
         if is_dir {
-            let children = build_nodes(&path, depth + 1);
+            let children = build_nodes(&path, depth + 1, show_hidden);
             dirs.push(FileNode {
                 path,
                 name,
@@ -339,8 +305,15 @@ pub struct FileTree {
     pub root: PathBuf,
     pub nodes: Vec<FileNode>,
     pub selected: Option<PathBuf>,
+    /// Show dotfiles in the listing. `target`/`.git`/`node_modules`/`.idea`
+    /// stay skipped either way — see [`build_nodes`].
+    pub show_hidden: bool,
     expanded: HashSet<PathBuf>,
     _watcher: Option<notify::RecommendedWatcher>,
+    /// Kept so a watcher can be built *after* construction — see
+    /// [`FileTree::start_watching`], which is what makes a folder opened from
+    /// the first-run screen watched rather than merely listed.
+    tx: Sender<notify::Result<notify::Event>>,
     rx: Option<Receiver<notify::Result<notify::Event>>>,
     last_event: Option<Instant>,
     needs_refresh: bool,
@@ -371,37 +344,49 @@ pub struct FileTree {
 }
 
 impl FileTree {
+    /// A tree rooted at a folder: listed, and watched.
     pub fn new(root: PathBuf) -> Self {
+        Self::build(Some(root))
+    }
+
+    /// A tree with no folder open.
+    ///
+    /// Nothing listed, and — the part that matters — **nothing watched**. The
+    /// watcher is recursive from the root, so a tree built with a placeholder
+    /// root would be watching a directory the app is not even showing: a first
+    /// run watching the install folder (or, for a developer, a whole build
+    /// tree) and paying a wake-up for every file in it. Until a folder is
+    /// opened with [`FileTree::set_root`], there is no root to watch.
+    pub fn empty() -> Self {
+        Self::build(None)
+    }
+
+    fn build(root: Option<PathBuf>) -> Self {
         let (tx, rx): (
             Sender<notify::Result<notify::Event>>,
             Receiver<notify::Result<notify::Event>>,
         ) = std::sync::mpsc::channel();
-        let watcher = match notify::recommended_watcher(move |ev| {
-            let _ = tx.send(ev);
-        }) {
-            Ok(mut w) => {
-                if w.watch(&root, RecursiveMode::Recursive).is_ok() {
-                    Some(w)
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
-        };
-        let nodes = build_nodes(&root, 0);
+        let nodes = root
+            .as_ref()
+            .map(|root| build_nodes(root, 0, false))
+            .unwrap_or_default();
         let mut expanded = HashSet::new();
-        expanded.insert(root.clone());
-        Self {
-            root: root.clone(),
+        if let Some(root) = &root {
+            expanded.insert(root.clone());
+        }
+        let mut tree = Self {
+            root: root.clone().unwrap_or_default(),
             nodes,
+            show_hidden: false,
             selected: None,
             expanded,
-            _watcher: watcher,
+            _watcher: None,
+            tx,
             rx: Some(rx),
             last_event: None,
             needs_refresh: false,
             create_mode: None,
-            create_parent: root,
+            create_parent: root.unwrap_or_default(),
             create_name: String::new(),
             inline_focus_pending: false,
             rename_target: None,
@@ -411,6 +396,32 @@ impl FileTree {
             terminal_here: None,
             error: None,
             opened_file: None,
+        };
+        tree.start_watching();
+        tree
+    }
+
+    /// Start watching `self.root`, unless something already is.
+    ///
+    /// A method rather than a constructor detail because there are two ways to
+    /// reach a root that needs a watcher: the constructor, and `set_root` on a
+    /// tree that began with no folder at all. The second is the one that is easy
+    /// to miss and was missed — the first-run screen's tree has no watcher by
+    /// design, so a `set_root` that only *moves* an existing watch would list the
+    /// folder the user just opened and then never notice a file changing in it.
+    /// `set_root` therefore re-watches when it has a watcher and calls this when
+    /// it does not, and the no-op early return is what keeps the two paths from
+    /// stacking two watchers on one root.
+    fn start_watching(&mut self) {
+        if self._watcher.is_some() || self.root.as_os_str().is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        if let Ok(mut watcher) = notify::recommended_watcher(move |event| {
+            let _ = tx.send(event);
+        }) {
+            let _ = watcher.watch(&self.root, RecursiveMode::Recursive);
+            self._watcher = Some(watcher);
         }
     }
 
@@ -439,7 +450,12 @@ impl FileTree {
         }
     }
 
+    /// Point the tree at a folder: watch it, list it, and drop every
+    /// interaction that belonged to the old one.
     pub fn set_root(&mut self, root: PathBuf) {
+        // Move the watch when there is one. Unwatching alone would leave the new
+        // root unwatched — the tree would go quiet on a folder the user can see,
+        // and the first external edit would never arrive.
         if let Some(w) = self._watcher.as_mut() {
             let _ = w.unwatch(&self.root);
             let _ = w.watch(&root, RecursiveMode::Recursive);
@@ -455,6 +471,9 @@ impl FileTree {
         self.delete_target = None;
         self.error = None;
         self.opened_file = None;
+        // And build one when there was none — the first-run screen's tree, whose
+        // folder arrives here. A no-op when the watch was moved above.
+        self.start_watching();
         self.refresh();
     }
 
@@ -470,8 +489,21 @@ impl FileTree {
         );
     }
 
+    /// Show or hide dotfiles, rebuilding only when the answer actually changed.
+    ///
+    /// Called from the settings panel every time it is touched, so the guard
+    /// matters: a rebuild re-reads the whole tree, and the panel is redrawn
+    /// every frame it is open.
+    pub fn set_show_hidden(&mut self, show: bool) {
+        if self.show_hidden == show {
+            return;
+        }
+        self.show_hidden = show;
+        self.refresh();
+    }
+
     pub fn refresh(&mut self) {
-        self.nodes = build_nodes(&self.root, 0);
+        self.nodes = build_nodes(&self.root, 0, self.show_hidden);
         self.needs_refresh = false;
         self.last_event = None;
     }
@@ -602,10 +634,20 @@ impl FileTree {
     /// entirely when it is collapsed.
     fn render_root_row(&mut self, ui: &mut egui::Ui) -> bool {
         let root = self.root.clone();
+        // The panel is hidden while no folder is open, so this normally has a
+        // real root — but an empty heading is the one thing that would look
+        // broken if a future path drew the panel anyway, so it says what it is.
         let name = root
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| root.display().to_string());
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                if root.as_os_str().is_empty() {
+                    "no folder open".to_string()
+                } else {
+                    root.display().to_string()
+                }
+            });
         let base = ui.cursor().left();
         let row_w = ui.available_width().max(80.0);
         let (row, resp) = ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::click());
@@ -972,10 +1014,9 @@ impl FileTree {
         // back explicitly.
         ui.add_space(TREE_TOP_GAP);
 
-        // The footer is pinned to the bottom of the panel, so reserve its
-        // height before sizing the scrolling tree above it.
-        let panel_w = ui.available_width();
-        let tree_h = (ui.available_height() - footer_height(ui, panel_w)).max(60.0);
+        // The tree fills the panel down to the status bar; the floor only
+        // guards a pathologically short panel.
+        let tree_h = ui.available_height().max(60.0);
         egui::ScrollArea::vertical()
             .id_salt("snor_tree_scroll")
             .max_height(tree_h)
@@ -995,31 +1036,6 @@ impl FileTree {
                     }
                 }
             });
-
-        // Footer, matched to the reference: left-aligned rather than centred,
-        // sized as a fraction of the panel, caption under the mascot, and a
-        // gap before the status bar. No rule above it — in the reference the
-        // only lines down here are the status bar's own top edge.
-        //
-        // There is no space added between the mascot and the caption: the
-        // creature's shapes stop short of the bottom of the block they are
-        // given, and that empty band *is* the gap the reference shows between
-        // the feet and the text. Adding more on top of it doubled the gap.
-        ui.horizontal(|ui| {
-            ui.add_space(FOOTER_PAD * panel_w);
-            crate::mascot::snorri(ui, FOOTER_MASCOT * panel_w)
-                .on_hover_text("Shhh… Snorri is compiling dreams.");
-        });
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.add_space(FOOTER_PAD * panel_w);
-            ui.label(
-                egui::RichText::new("Rest. Then build again.")
-                    .size(FOOTER_CAPTION_SIZE)
-                    .color(theme::moss()),
-            );
-        });
-        ui.add_space(FOOTER_BOTTOM_GAP * panel_w);
 
         // Delete confirm modal
         if let Some(target) = self.delete_target.clone() {
@@ -1044,6 +1060,40 @@ impl FileTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first-run screen depends on this: no folder means no listing, and —
+    /// the part that costs something every frame — no recursive watch on a
+    /// directory the app is not even showing.
+    #[test]
+    fn a_tree_with_no_folder_lists_nothing_and_watches_nothing() {
+        let tree = FileTree::empty();
+        assert!(tree.root.as_os_str().is_empty(), "an empty tree has no root");
+        assert!(tree.nodes.is_empty(), "nothing to list");
+        assert!(tree.expanded.is_empty(), "nothing expanded");
+        assert!(tree._watcher.is_none(), "no folder means no recursive watch");
+    }
+
+    /// The first-run screen's tree has no watcher, so this is the path that has
+    /// to *build* one. A folder opened from there must be watched, not merely
+    /// listed — otherwise the first agent that edits a file in it is invisible,
+    /// and the tree quietly stops being the thing that notices.
+    #[test]
+    fn opening_a_folder_from_the_first_run_screen_starts_a_watch() {
+        let dir = std::env::temp_dir().join(format!("snor-tree-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("a.txt"), "hi").expect("write a file");
+
+        let mut tree = FileTree::empty();
+        assert!(tree._watcher.is_none(), "a first run watches nothing");
+        tree.set_root(dir.clone());
+        assert!(
+            tree._watcher.is_some(),
+            "the folder it was just given must be watched"
+        );
+        assert!(!tree.nodes.is_empty(), "and listed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Regression: files used to skip the chevron column in the wrong place, so
     /// a child row's badge landed *left* of its parent's folder glyph.
@@ -1105,7 +1155,7 @@ mod tests {
     #[test]
     fn lists_project_root() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let nodes = build_nodes(&root, 0);
+        let nodes = build_nodes(&root, 0, false);
         let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
         assert!(names.contains(&"Cargo.toml"), "names: {names:?}");
         assert!(names.contains(&"src"), "names: {names:?}");

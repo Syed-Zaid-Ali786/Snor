@@ -40,7 +40,7 @@ without constantly switching tools.
   Enter, arrows, Tab, Backspace, Ctrl+C all reach it. It answers DSR/CPR/DA
   queries so PSReadLine never blocks.
 - Terminal history that is actually reachable: the wheel scrolls back through
-  1000 lines, find searches them (live output and history), and
+  1000 lines by default, find searches them (live output and history), and
   `Ctrl+Shift+C` copies the selection with the grid's padding trimmed off so it
   pastes cleanly. `Ctrl+wheel` zooms the grid text.
 - Attention flags: a shell that rings its bell or retitles itself since you
@@ -58,6 +58,12 @@ without constantly switching tools.
 - Dim Mode (`Ctrl+Shift+D`): lowers the physical backlight so long agent
   sessions can run with the screen dark. A moon in the status bar shows while
   active; machines without brightness control just get a notice.
+- A settings panel (the gear at the far right of the status bar) with eight
+  knobs: the shell a new tab starts, the terminal and editor font sizes,
+  scrollback rows, showing hidden files, whether the explorer follows the
+  focused shell, the dim level and the UI scale. It applies as you touch it and
+  writes `%APPDATA%\Snor\settings.toml`, so the sizes and zoom you chose come
+  back on the next launch.
 
 **A calm editor underneath**
 - Badge tabs, line-number gutter, tree-sitter highlighting (rust/json/js/toml
@@ -71,13 +77,17 @@ without constantly switching tools.
   Closing a tab, or the window, with unsaved work asks first.
 - File tree with create/rename/delete, auto-refresh via a filesystem watcher,
   and a resizable, collapsible explorer (`Ctrl+B`).
+- It remembers the folder you opened and reopens it next launch, and on a first
+  run it asks for one instead of guessing. The working directory is a property
+  of how the app was started — a build tree, an install folder, wherever you
+  double-clicked from — and it is not an answer to "what are you working on".
 
 **Deliberately lean**
 - No git integration — use your own client. The status bar reads `.git/HEAD`
   for the branch name, which is one 40-byte file and not a client. No
   telemetry, no accounts, no cloud. No plugin system to feed.
-- ~11 MB release binary (strip + thin LTO). 86 tests, clippy clean on every
-  commit, CI on `main` and `dev`.
+- ~11 MB release binary (strip + thin LTO). 106 app tests plus 19 installer
+  tests, clippy clean on every commit, CI on `main` and `dev`.
 
 ## Screenshots
 
@@ -109,6 +119,27 @@ cargo run --release
 Debug builds keep a console window for logs; release builds hide it. Open a
 folder from the top bar, open a terminal with `Ctrl+Tab`, and run your agent
 of choice inside (the author drives it with `opencode`).
+
+The first launch asks which folder to open and remembers it from then on, so
+the second one is already in your project.
+
+## Building the installer
+
+The setup wizard lives in `installer/` — a second crate in the same workspace,
+wearing the app's own palette and window chrome (it compiles `theme.rs`,
+`fonts.rs` and `icons.rs` straight out of `src/`, so the two can never drift).
+It packs to a single distributable file:
+
+```powershell
+cargo build --release                        # the app
+cargo build --release -p snor-installer      # the wizard and the packer
+target/release/snor-pack.exe target/release/snor-setup.exe target/release/snor.exe dist/SnorSetup.exe
+```
+
+`dist\SnorSetup.exe` installs per-user (no administrator prompt), adds
+optional Start Menu and desktop shortcuts, and registers an uninstaller that
+runs the same wizard. See `installer/README.md` for the bundle format and the
+whole flow.
 
 ## Shortcuts
 
@@ -190,7 +221,7 @@ PRs welcome. The rules are short:
 
 - One logical change per commit, `fix:` / `feat:` prefixes.
 - `cargo clippy --all-targets -- -D warnings` clean and `cargo test` green —
-  CI enforces both, and the bar is 66 passing tests.
+  CI enforces both, and the bar is 117 passing tests.
 - Keep it lean: no git integration, no telemetry, no emojis in code, commits,
   or docs.
 - GUI behavior can't be verified headlessly — rebuild, relaunch, confirm by

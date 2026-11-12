@@ -11,7 +11,7 @@ mod file_tree;
 mod fonts;
 mod git;
 mod icons;
-mod mascot;
+mod settings;
 mod syntax;
 mod terminal;
 mod theme;

@@ -17,6 +17,8 @@ cargo run              # debug build (keeps console window)
 cargo run --release    # release build (no console, strip + thin LTO)
 cargo test             # all unit + integration tests (includes a live pty test, ~20s max)
 cargo clippy --all-targets -- -D warnings   # must be clean before commit
+cargo test -p snor-installer                # the installer crate, same rules
+cargo clippy -p snor-installer --all-targets -- -D warnings
 Get-Process Snor | Select-Object Name, @{N='MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}
 ```
 
@@ -40,12 +42,91 @@ otherwise `cargo build` fails with `os error 5`.
 | `fonts.rs` | Vendors Space Grotesk (three static weights under `assets/fonts/`) and registers it as the *proportional* family, with egui's built-ins kept as fallbacks. Monospace is deliberately untouched — the gutter and the terminal grid depend on a fixed advance width. `MEDIUM`/`BOLD` are exposed as named families because `RichText::strong()` only swaps colour in egui, never the face. |
 | `app.rs` | Shell: title bar, left panel, status bar, center split (editor + terminal), global shortcuts (Ctrl+Tab terminal, Ctrl+B explorer), Run-button wiring (`editor.want_run` -> `terminal.send_line("cargo run")`). Owns `show_explorer` (the status-bar sidebar toggle). Editor renders before terminal every frame — terminal reads input events after the editor. |
 | `editor.rs` | Tabs (`OpenBuffer`), keyword-fallback highlighter, find (Ctrl+F), gutter, cursor readout (`cursor_line/col`), `want_run` flag. `ui(&mut self, ui, workdir)` — workdir seeds the `+` file picker. |
-| `file_tree.rs` | Explorer tree (depth cap 8, skips `target/.git/node_modules/.idea`, 2000-entry cap), create/rename/delete + confirm modal, `notify` watcher with 300ms debounce, `opened_file` handoff to the editor. |
+| `file_tree.rs` | Explorer tree (depth cap 8, skips `target/.git/node_modules/.idea`, 2000-entry cap), create/rename/delete + confirm modal, `notify` watcher with 300ms debounce, `opened_file` handoff to the editor. `empty()` is the no-folder state: nothing listed and nothing watched. |
 | `terminal.rs` | Multi-session ConPTY. `Terminal` owns `Vec<Session>` + `active_tab`; each `Session` owns its own pty, reader thread, `vt100::Parser` scrollback, selection, attention flag, shell and query-responder buffer. Tab strip spawns/switches/closes/renames shells; scrollback, copy, find, zoom and shell choice; `collapsed`/`fullscreen`/`hidden` + drag height. |
-| `git.rs` | The branch name, read from `.git/HEAD`. One file read — deliberately not git integration. |
+| `git.rs` | The branch name, read from `.git/HEAD`. One file read — deliberately not git integration. An empty root names no repository, which is load-bearing (see the folder section below). |
 | `syntax.rs` | Tree-sitter highlight to `LayoutJob` (rust/json/js/toml, 100KB cap), `None` on unsupported/over-limit so the caller falls back. |
 | `theme.rs` | Calm dark-green palette, three surface tones (`surface_title` / `surface_body` / `surface_recessed`), `file_badge()` (letter + colors per extension). |
-| `widgets.rs` | `clickable_label()` — the one correct way to make a text label behave like a button. See "Clickable labels" below; a bare `Label` + `on_hover_cursor` is wrong in two separate ways. |
+| `settings.rs` | The user's nine scalars in `%APPDATA%\Snor\settings.toml`: a hand-rolled `key = value` format with a *total* parser (a bad value keeps its default, an unknown key is ignored) and clamping on both load and save. See "Settings" below before adding a tenth or wiring one. `last_folder` is the ninth, and the only one the app writes itself.
+| `widgets.rs` | `clickable_label()` — the one correct way to make a text label behave like a button. See "Clickable labels" below; a bare `Label` + `on_hover_cursor` is wrong in two separate ways. Also the prompt buttons (accent primary against an outlined alternative), which the editor's empty state and the first-run screen both draw — one implementation, because two is how they drift. |
+
+## The installer (`installer/`)
+
+A second crate in the same workspace (`members = ["installer"]`,
+`default-members = ["."]`, so root `cargo build` / `test` / `clippy` keep
+targeting the app alone). `snor-setup.exe` is the wizard and `snor-pack.exe`
+wraps it into one file; both build with `-p snor-installer`.
+`installer/README.md` is the user-facing story — this is the contributor one.
+
+**The design language is compiled in, not copied.** `installer/src/lib.rs`
+includes the app's `theme.rs`, `fonts.rs` and `icons.rs` through `#[path]`
+includes. Three consequences are load-bearing:
+
+- A palette or chrome change lands in both windows or in neither. Do not
+  "fix" a colour in the installer — there is nothing there to fix; change
+  `src/theme.rs`.
+- The include is why `theme::medium()`'s reference to `crate::fonts` resolves
+  in both crates, and why those two files must be included as a pair.
+- `#[allow(dead_code)]` on the includes is correct, not sloppy: each file is
+  the app's *whole* module and the installer draws a subset of it. Trimming
+  the shared files to that subset is exactly the drift the include exists to
+  prevent. The crate is `publish = false` for the same reason — the include
+  reaches outside the package directory.
+
+**The bundle is one file, read from its end.** `snor-pack` appends `snor.exe`
+plus a 28-byte footer (magic `SNORPKG1`, format version, payload length,
+FNV-1a). The setup locates its payload by reading back from EOF — no PE
+parsing — and verifies the checksum before writing anything. Packing strips
+any previous bundle first, so it is idempotent; `snor-pack --verify <file>`
+checks a bundle without running it.
+
+**`Launch::detect` decides the mode before the window exists, and its priority
+order is the design:**
+
+1. `--uninstall` on the command line.
+2. An appended payload → install.
+3. A `uninstall.info` beside the binary → uninstall. This is what identifies
+   the copied uninstaller, and it must come before the sidecar check, because
+   an installed directory contains an `snor.exe` too.
+4. An `snor.exe` sidecar → install, so `cargo run -p snor-installer --bin
+   snor-setup` works beside a release build without a repack.
+5. Anything else → the styled "this file does not contain Snor" screen.
+
+**An install is per-user and reversible, and every reversible step is
+recorded.** Files go to `%LOCALAPPDATA%\Programs\Snor` — writable without
+elevation, so no UAC can interrupt the wizard mid-run. Shortcuts are made
+through PowerShell's `[Environment]::GetFolderPath`, which resolves a
+redirected Desktop where `%USERPROFILE%\Desktop` would not, and exactly the
+paths that were created are written into `uninstall.info`; uninstall removes
+the *recorded* paths, never a re-derived guess. `uninstall.exe` is the setup
+binary's own prefix — copied before the payload starts — so the uninstaller
+does not carry an 11 MB app around. The Settings > Apps entry is one `HKCU`
+key, and the folder's own removal (including the running uninstaller) is
+handed to a detached `cmd` — via a **batch file in `%TEMP%`**, not a `cmd /C
+"<script>"` argument, because Rust re-quotes such an argument with `\"` that
+`cmd.exe` does not understand, and the first live run left the folder behind
+for exactly that reason. The batch waits (`ping`) and **retries** the `rmdir`
+thirty times, because the uninstaller's own image stays locked for a beat
+after it exits. It runs from every close path — `close_requested` and our own
+cross — exactly once, and deletes itself either way.
+
+**The window is the app's chrome on a fixed dialog.** Same constants for the
+bar, same `window_edge` frame, same first-frame placement
+(`centred_on_monitor` is the app's `fit_to_monitor` minus the resizing case,
+tested the same three ways, taskbar reserve included), and deliberately no
+maximise and no resize bands — there is nothing to resize.
+`ui::primary_button` pairs `accent` with `on_accent` (the tab badges' pair)
+and keys its cursor off `contains_pointer` for the same long-press reason as
+`widgets::clickable_label`.
+
+The "Open Snor" hand-off sets the child's working directory to the install
+folder, which used to be how the app decided its workspace. It no longer is —
+the app asks for a folder on a first run and remembers it (see the folder
+section above) — so that directory is only where a shell starts before any
+folder has been chosen, which is a role the install folder fills perfectly.
+
+The wizard's own behaviour — pixels, the folder dialog, PowerShell's real
+output — needs a human look after a rebuild, like everything else GUI here.
 
 ## Clickable labels — read this before making anything clickable
 
@@ -187,11 +268,16 @@ history length, so the offset is set and then read back (`apply_scroll`).
 - **Renaming touches `custom_title`, never `title`.** `next_free_title` compares
   against `title`, so a renamed tab cannot make the next shell reuse a name that
   is already on screen. An empty name hands the tab back to its automatic label.
-- **Zoom lives in `ViewState`, shared by both layouts.** `term_cell_size(ui,
-  zoom)` is read by `Terminal::ui`, `flow_ui` and `render_pane` — sizing happens
-  through the ordinary `apply_size` path, so a zoom is indistinguishable from a
-  window resize as far as the ptys are concerned. Ctrl+wheel comes from egui's
-  own `InputState::zoom_delta`, which nothing else in this app reads.
+- **The grid face lives in `ViewState`, shared by both layouts, and it is an
+  *absolute* point size — not a multiplier.** `term_cell_size(ui, font_size)` is
+  read by `Terminal::ui`, `flow_ui` and `render_pane`, and that same number is
+  what the settings panel shows and the file stores; "12.5 times 1.0" is a size
+  nobody typed. Sizing still happens through the ordinary `apply_size` path, so
+  changing the face is indistinguishable from a window resize as far as the
+  ptys are concerned. Ctrl+wheel comes from egui's own
+  `InputState::zoom_delta`, which nothing else in this app reads, and
+  `ZOOM_MIN`/`ZOOM_MAX` *are* the settings bounds rather than a second range
+  that happens to contain them.
 - **Shell detection is a lookup, not a probe.** `installed_from` scans `PATH`
   for the executable's filename and takes `COMSPEC` for `cmd`; spawning
   `pwsh -c exit` to test for it would spawn a process on every start to draw a
@@ -557,22 +643,158 @@ Lowers the physical backlight so agents can keep running with the screen dark.
   panel, so a dimmed screen looks identical in a PNG. Confirm the level by
   re-reading `CurrentBrightness` after the toggle, never by looking at a capture.
 
+## Settings (`settings.rs`)
+
+One file, `%APPDATA%\Snor\settings.toml`, holding nine scalars: the shell a new
+terminal tab starts, the terminal and editor faces, scrollback rows, hidden
+files, the context-follow switch, the dim level, the UI scale and the folder
+the user opened last. `eframe` is built without the `persistence` feature, so
+before this module every one of those was either a constant or forgotten on
+exit — the window re-centred itself every launch and `Ctrl+wheel`'s zoom died
+with the process.
+
+- **Hand-rolled `key = value`, not a TOML crate.** Nine scalars, and every
+  field is *total*: a missing key, an unparseable value and an unknown key all
+  leave the default in place rather than failing the load. A parser dependency
+  would earn its keep on nothing. The `.toml` extension stays because the file
+  *is* TOML-shaped and a human can edit it as one; this reader is the subset
+  Snor writes.
+- **Every default is byte-identical to the constant it replaces.**
+  `TERMINAL_FONT_DEFAULT` *is* `terminal::TERM_FONT_SIZE` and `SCROLLBACK_DEFAULT`
+  *is* `terminal::SCROLLBACK`, so the existing suite is the proof that the
+  plumbing changed no behaviour.
+- **Clamping is not defensive padding.** These values reach a font id, a
+  `vt100` buffer size and a viewport command, and a settings file is a text file
+  a user edits by hand, so `clamped()` runs on everything loaded and again on
+  everything written.
+- **`last_folder` is written by the app, and is not clamped.** It is set when a
+  folder is opened rather than from a panel row, and the only question worth
+  asking of a path is answered where it is used — `is_dir`, in
+  `resolve_workspace`. It is written even when empty, because `render` writes
+  every key: "written as empty" is how the file says "none chosen" without a
+  second format, and the rendered header tells a hand-editing user that clearing
+  it brings the first-run screen back.
+- **The panel applies as it is touched; there is no Apply button.** Snor has no
+  navigation and every knob is one scalar, so a half-applied state would be
+  worse than no panel. `SnorApp::settings_changed` re-applies the whole set —
+  each setter is idempotent, so there is nothing to diff — and sets
+  `settings_dirty`.
+- **The grid face is read *from* the terminal, never written to it.**
+  `Ctrl+wheel` changes it without touching the panel, so `settings_changed`
+  takes `terminal.font_size()` as the truth. Without that, moving any *other*
+  row would silently undo a zoom. `SnorApp::drop` writes the same value, which
+  is what makes the last wheel zoom the one that comes back.
+- **A slider drag is one write, not sixty.** The file is flushed from `ui` only
+  when `settings_dirty` is set *and* `pointer.any_down()` is false, so a value
+  still being dragged has no final number to store.
+- **Scrollback is deliberately not live.** `vt100::Parser`'s history depth is
+  fixed when it is built, so the row is labelled "next shell" rather than
+  silently rebuilding the parser and throwing the history away.
+- **`ui_scale` is `Context::set_zoom_factor`, and it re-runs the window fit.**
+  The logical window is a different size after a scale change, so
+  `window_fitted` is cleared — otherwise a grown window hangs off the screen it
+  was fitted to, which is the bug the placement code exists to prevent.
+- **An uninstalled shell stays selectable.** The menu offers the installed
+  shells *plus* whatever the file already names, so a settings file carried from
+  another machine does not silently revert its shell.
+- **A chosen shell reaches the startup tab, and only that tab is rewritten.**
+  `Terminal::new` builds tab 1 before the file is read, so `choose_shell` also
+  rewrites sessions that have not *started* — they have no process to interrupt
+  and no history to lose, so the pick is simply the shell they will run. A
+  started session is never touched, which is the same rule that keeps a menu
+  click from restarting an agent mid-task. Guarded by
+  `the_chosen_shell_reaches_the_startup_tab` and
+  `changing_the_shell_never_touches_a_started_tab`.
+- **The gear sits in the reference's far-right status-bar slot**, which the
+  terminal toggle had been filling because it was the only control there was.
+  Opening the panel is also where `settings.terminal_font` is reconciled with
+  the live grid, so the slider starts from what is actually on screen.
+
+## The remembered folder and the first-run screen
+
+Snor used to open `std::env::current_dir()` as its workspace, and that is the
+bug this replaced: a working directory is a property of *how the process was
+started*, not of the user's work. A developer double-clicking `snor.exe` out of
+a build tree got that tree, and an installed user launched by the installer got
+the install folder. The rules that replaced it are all load-bearing:
+
+- **`last_folder` is the remembered choice; `tree.root` is not.** The explorer
+  is re-rooted on purpose by auto context switching, so `SnorApp::folder` is a
+  separate `Option<PathBuf>` and only a folder the *user* picked is written to
+  the file. An agent that `cd`s around must not rewrite what comes back next
+  launch.
+- **`resolve_workspace` is pure and has three outcomes**: a folder that is still
+  a directory reopens; one that has been moved or deleted asks again *and names
+  it* (`lost_folder`); nothing remembered asks. It never falls back to the
+  working directory — that fallback *is* the bug, and a test says so.
+- **`workdir()` is for commands, not for the workspace.** Shells, the Run
+  button and the file dialogs take the folder when there is one and the launch
+  directory when there is not, because a shell has to start somewhere. Nothing
+  that decides *what the user is working on* may read it. It returns an owned
+  `PathBuf` because a borrow taken from `self` cannot coexist with the mutable
+  borrow of the field being called on — `self.terminal.reveal(self.workdir())`
+  is E0502, and the old `&self.tree.root` only worked because two *disjoint
+  fields* can be borrowed at once.
+- **No folder means no tree at all.** `FileTree::empty()` lists nothing and,
+  the part that costs something every frame, *watches* nothing: the watch is
+  recursive from the root, so a placeholder root would watch an install folder
+  or an entire build tree for a window that is not showing either.
+- **Which is why `set_root` has to be able to *build* a watcher**
+  (`start_watching`, with the sender kept on the struct). A `set_root` that
+  only moved an existing watch would list the folder the user had just opened
+  and then never notice a file changing in it — the tree would go quiet exactly
+  when it started being useful. Guarded by
+  `opening_a_folder_from_the_first_run_screen_starts_a_watch`.
+- **`sync_context_root` returns early when there is no folder.**
+  `context_session` reports the first session on the first frame, so without
+  that guard the first-run screen would last exactly one frame before a shell's
+  directory replaced it: the same bug arriving by another door.
+- **An empty root names no repository** (`git::git_dir`).
+  `Path::new("").join(".git")` is the *relative* path `.git`, which the
+  filesystem resolves against the process working directory — which is how the
+  status bar briefly reported the branch of wherever the app had been launched
+  from, right next to a window claiming no folder was open.
+- **One funnel.** The explorer's header button and the first-run screen both go
+  through `open_folder` → `set_folder`, which is the only place that sets
+  `folder`, moves the tree, reveals the panel and marks the settings dirty. A
+  second path that forgets the last step is exactly the bug this shape exists to
+  prevent.
+
+The screen itself keeps the shell — an agent-driven workspace is useless
+without a way to run things — and gives way everywhere else: the editor, and
+the explorer, which is hidden outright rather than left empty. Its two actions
+are the app's own prompt buttons, lifted from the editor's empty state into
+`widgets` for exactly this reason.
+
 ## Tests
 
-- `cargo test` must stay green (86 tests): editor roundtrip, find, unicode
+- `cargo test` must stay green (115 tests): editor roundtrip, find, unicode
   highlight, key mapping, query responder, file listing, both focus-mechanism
-  tests, the four terminal-tab tests (`tabs_spawn_and_switch`,
+  tests,  the six terminal-tab tests (`tabs_spawn_and_switch`,
   `closing_the_last_tab_hides_the_panel_and_reveal_restores_it`,
   `closing_an_earlier_tab_keeps_the_same_shell_selected`,
-  `tab_numbers_take_the_lowest_free_slot`), the grid-padding pair
+  `tab_numbers_take_the_lowest_free_slot`,
+  `the_chosen_shell_reaches_the_startup_tab`,
+  `changing_the_shell_never_touches_a_started_tab`), the grid-padding pair
   (`flow_pane_sizing_reserves_its_header` and its side-gap twin
   `flow_pane_sizing_reserves_its_side_gaps`),
   `closing_the_last_tab_empties_the_list_without_underflow`, the three
   window-placement tests (`floating_window_is_placed_fully_on_screen`,
   `a_window_taller_than_the_monitor_is_shrunk_to_fit`,
-  `a_misreported_monitor_cannot_produce_a_negative_size`), and
+  `a_misreported_monitor_cannot_produce_a_negative_size`), the nineteen
+  settings tests (round trip, missing/unknown/malformed keys, clamping,
+  the key list, a real save/reload, a remembered folder with spaces in it), the
+  three dim-level tests
+  (`changing_the_level_while_dimmed_applies_it_without_losing_the_restore`,
+  `changing_the_level_while_idle_touches_nothing`,
+  `a_level_outside_what_wmi_accepts_is_clamped`), and
   `pty_powershell_echo_roundtrip` (Windows-only, spawns a real shell;
   bounded ~20s; proves spawn/write/poll/responder end to end).
+- `cargo test -p snor-installer` must stay green (19 tests): the bundle round
+  trip, corruption and truncation refusal, idempotent repacking, the manifest
+  round trip, PowerShell quoting, the cleanup command, UTF-16 console
+  decoding, the window-placement trio, and pasted-path cleanup — plus the
+  shared `theme` tests, which run in both crates.
 - Hermetic twins for the newer behaviour, none of which needs a pty because
   `Session::ingest` is the same call `poll` makes:
   `wheel_history_holds_what_has_scrolled_off_the_screen`,
@@ -591,7 +813,14 @@ Lowers the physical backlight so agents can keep running with the screen dark.
   HEAD, worktree `gitdir:` file, and every unreadable case) and the editor's
   `an_externally_rewritten_file_reloads_itself`,
   `a_dirty_buffer_reports_a_conflict_instead_of_reloading`,
-  `closing_a_tab_with_unsaved_edits_asks_first`.
+  `closing_a_tab_with_unsaved_edits_asks_first`. The remembered folder's own
+  tests are the same kind — `a_folder_that_is_still_there_is_reopened`,
+  `a_remembered_folder_that_is_gone_asks_again_by_name`,
+  `a_first_run_asks_rather_than_guessing_a_directory`,
+  `a_tree_with_no_folder_lists_nothing_and_watches_nothing`,
+  `opening_a_folder_from_the_first_run_screen_starts_a_watch` and
+  `an_empty_root_names_no_repository` — pure or temp-directory, none of them
+  needing a window.
 - **Scrollback, selection, find, attention, zoom and the shell menu are all GUI
   behaviour and cannot be verified headlessly.** The tests prove the state and
   the parsing; whether the wheel actually moves the view, whether the tint lands
