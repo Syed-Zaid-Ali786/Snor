@@ -6,7 +6,7 @@
 //! deliberately absent relative to the app: maximise and the resize bands, and
 //! the F11 path — this is a fixed dialog, and there is no workspace behind it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -51,10 +51,36 @@ pub enum Launch {
 
 impl Launch {
     pub fn detect() -> Self {
-        let exe = std::env::current_exe().unwrap_or_default();
+        // `current_exe` failing used to fall back to an empty path, which then
+        // made `dir` the empty directory — and the uninstaller's whole job is to
+        // delete *the directory it is in*. Refusing is the only safe answer.
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                return Launch::MissingPayload(format!(
+                    "could not locate this program's own file ({e}) — run setup from a \
+                     folder it can read"
+                ));
+            }
+        };
         let dir = exe.parent().map(PathBuf::from).unwrap_or_default();
-        if std::env::args().any(|arg| arg == "--uninstall") {
-            return Launch::Uninstall(dir);
+        // `args_os`, not `args`: `args()` panics on an argument that is not valid
+        // Unicode, so a path carrying an unpaired surrogate would take the
+        // installer down before its window ever opened.
+        if std::env::args_os().any(|arg| arg.to_string_lossy() == "--uninstall") {
+            // `--uninstall` is honoured only beside an actual installation. It
+            // used to name *whichever* directory held this binary, and a
+            // finished uninstall hands that whole directory to `rmdir /S /Q` —
+            // so `target\release\snor-setup.exe --uninstall`, or a copy dropped
+            // on the Desktop, erased the build tree or the Desktop itself.
+            if dir.join(install::MANIFEST).is_file() {
+                return Launch::Uninstall(dir);
+            }
+            return Launch::MissingPayload(
+                "there is no Snor installation beside this file, so there is nothing to \
+                 remove. Run the uninstaller from the folder Snor was installed into."
+                    .into(),
+            );
         }
         match crate::payload::parse_file(&exe) {
             Ok(Some(bundle)) => Launch::Install(bundle),
@@ -68,16 +94,14 @@ impl Launch {
                     return Launch::Uninstall(dir);
                 }
                 match crate::payload::sidecar(&exe) {
-                    Some(sidecar) => match std::fs::read(&sidecar) {
+                    Some(sidecar) => match read_sidecar(&sidecar) {
                         Ok(app) => Launch::Install(Bundle {
                             exe: app,
                             prefix_len: std::fs::metadata(&exe)
                                 .map(|meta| meta.len())
                                 .unwrap_or(0),
                         }),
-                        Err(e) => {
-                            Launch::MissingPayload(format!("could not read {}: {e}", sidecar.display()))
-                        }
+                        Err(message) => Launch::MissingPayload(message),
                     },
                     None => Launch::MissingPayload(
                         "This copy of Snor Setup does not contain Snor. \
@@ -96,6 +120,34 @@ impl Launch {
         }
     }
 }
+/// The largest file this installer will accept as a sidecar payload.
+///
+/// The sidecar path has neither a length nor a checksum to check — it is just a
+/// file named `snor.exe` sitting beside the setup binary — so an unbounded
+/// `fs::read` would pull a multi-gigabyte file fully into memory (and then write
+/// a second copy of it) before anything looked at the contents. A cap is not
+/// verification; it is the one sanity check this path can make, and it fails
+/// closed rather than writing whatever was found.
+const MAX_SIDECAR_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read the sidecar `snor.exe`, refusing anything that is not a plausible app.
+///
+/// Used only by `Launch::detect`'s development fallback. A release install comes
+/// from a bundle, whose payload is length-checked and checksummed; this path
+/// exists so `cargo run -p snor-installer --bin snor-setup` works beside a build.
+fn read_sidecar(path: &Path) -> Result<Vec<u8>, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SIDECAR_BYTES {
+        return Err(format!(
+            "{} is not a usable Snor payload ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Install,
@@ -137,6 +189,33 @@ pub struct SetupApp {
     installed_exe: Option<PathBuf>,
     cleanup_scheduled: bool,
     window_fitted: bool,
+}
+
+/// What Escape means on a screen of the wizard.
+///
+/// Split out from the key handling because "leave the wizard" and "stop editing
+/// the folder" are two different intents, and the manual run's A2 was them being
+/// conflated: Escape in the install-folder field closed the whole window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EscapeAction {
+    /// Nothing is focused and nothing is running, so there is no state to
+    /// abandon: Escape leaves.
+    Close,
+    /// A field has focus. Escape belongs to the field, and the wizard stays.
+    StopEditing,
+    /// An install or uninstall is running. There is no half-done state to cancel
+    /// back out of, so Escape does nothing at all.
+    Ignore,
+}
+
+fn escape_action(editing: bool, busy: bool) -> EscapeAction {
+    if busy {
+        EscapeAction::Ignore
+    } else if editing {
+        EscapeAction::StopEditing
+    } else {
+        EscapeAction::Close
+    }
 }
 
 impl SetupApp {
@@ -382,10 +461,27 @@ impl SetupApp {
         let editing = ui.memory(|m| m.focused().is_some());
         let enter =
             !editing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if escape && self.screen != Screen::Progress {
-            self.close(ui.ctx());
-            return;
+        // Escape is always consumed here, so nothing downstream can act on it as
+        // well; what it *means* is `escape_action`'s. Enter above was already
+        // guarded this way and Escape was not, so pressing Escape to dismiss a
+        // path field closed the whole wizard mid-edit.
+        let pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if pressed {
+            match escape_action(editing, self.screen == Screen::Progress) {
+                EscapeAction::StopEditing => {
+                    // The field gives up focus, so the wizard stays open and the
+                    // *next* Escape leaves from a known state rather than from
+                    // one the user has to guess at.
+                    if let Some(id) = ui.memory(|m| m.focused()) {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                    }
+                }
+                EscapeAction::Close => {
+                    self.close(ui.ctx());
+                    return;
+                }
+                EscapeAction::Ignore => {}
+            }
         }
 
         ui.horizontal(|ui| {
@@ -759,5 +855,81 @@ mod tests {
             PathBuf::from("C:\\Program Files\\Snor")
         );
         assert_eq!(clean_dir("C:\\Snor"), PathBuf::from("C:\\Snor"));
+    }
+
+    /// Escape has three meanings, and conflating two of them is what closed the
+    /// whole wizard from inside the folder field during the manual run.
+    #[test]
+    fn escape_means_one_of_three_things() {
+        // Nothing focused, nothing running: leave.
+        assert_eq!(escape_action(false, false), EscapeAction::Close);
+        // A field has focus: the field takes it, the wizard stays. This is A2.
+        assert_eq!(escape_action(true, false), EscapeAction::StopEditing);
+        // Running an install or uninstall: nothing to cancel back into.
+        assert_eq!(escape_action(false, true), EscapeAction::Ignore);
+        assert_eq!(escape_action(true, true), EscapeAction::Ignore);
+    }
+
+    fn raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 200.0),
+            )),
+            time: Some(0.1),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// The premise `escape_action` rests on: a clicked `TextEdit` really does hold
+    /// egui focus, so `m.focused()` is not `None` while the folder is being edited.
+    ///
+    /// If this ever stops holding, `StopEditing` degrades into `Close` and A2
+    /// comes back — which is what the manual run reported against a build that
+    /// guarded the key but trusted this read.
+    #[test]
+    fn a_clicked_folder_field_reports_itself_as_focused() {
+        let ctx = egui::Context::default();
+        let mut dir = String::from(r"C:\Snor");
+        let mut field = egui::Rect::ZERO;
+
+        // Frame 0: the field exists. egui hit-tests against the previous frame's
+        // rects, so it cannot be pressed on the frame it first appears.
+        let out = ctx.run_ui(raw(vec![]), |ui| {
+            field = ui.add(egui::TextEdit::singleline(&mut dir)).rect;
+        });
+        out.drop_without_applying_deltas();
+        assert!(
+            field.width() > 0.0 && field.height() > 0.0,
+            "the field has no rect"
+        );
+
+        // Frame 1: the pointer arrives and presses.
+        let at = field.center();
+        let out = ctx.run_ui(
+            raw(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ui| {
+                ui.add(egui::TextEdit::singleline(&mut dir));
+            },
+        );
+        out.drop_without_applying_deltas();
+
+        // Frame 2: the focus read `action_bar` performs, before it consumes keys.
+        let out = ctx.run_ui(raw(vec![]), |ui| {
+            assert!(
+                ui.memory(|m| m.focused().is_some()),
+                "a clicked text field must report as focused"
+            );
+        });
+        out.drop_without_applying_deltas();
     }
 }
