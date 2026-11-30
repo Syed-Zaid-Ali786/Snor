@@ -559,7 +559,8 @@ fn cell_at_pos(
 }
 
 /// Whether two paths name the same directory, tolerating the spellings Windows
-/// allows — different case, a trailing separator, a `\\?\` prefix.
+/// allows — different case, a trailing separator, a `\\?\` prefix, an 8.3 short
+/// name such as `RUNNER~1`.
 ///
 /// Used to decide whether the visible shell can run a command where the caller
 /// wants it, so a comparison that called `C:\x` and `c:\x\` different would open
@@ -4749,14 +4750,19 @@ mod tests {
             };
             t.send_bytes(command.as_bytes());
             let deadline = Instant::now() + Duration::from_secs(15);
-            while s(&t).cwd != dir && Instant::now() < deadline {
+            // Raw equality is wrong here: `std::env::temp_dir()` can hand back an
+            // 8.3 short name (GitHub's runner exposes `C:\Users\RUNNER~1\...`)
+            // while the shell reports the long spelling of the same directory.
+            // `same_dir` canonicalises both sides, which expands the short name.
+            while !same_dir(&s(&t).cwd, &dir) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
                 t.poll();
             }
-            assert_eq!(
+            assert!(
+                same_dir(&s(&t).cwd, &dir),
+                "{shell:?}: reported {:?}, expected {:?}: {:?}: {:?}: {}",
                 s(&t).cwd,
                 dir,
-                "{shell:?}: {:?}: {:?}: {}",
                 s(&t).error,
                 s(&t).last_title,
                 s(&t).parser.screen().contents()
