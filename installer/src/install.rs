@@ -400,8 +400,10 @@ fn decode_console(bytes: &[u8]) -> String {
         && bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() >= bytes.len() / 4;
     if looks_utf16 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     } else {
