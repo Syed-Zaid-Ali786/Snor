@@ -83,19 +83,19 @@ fn keywords(lang: &str) -> &'static [&'static str] {
 }
 
 fn color_keyword() -> egui::Color32 {
-    egui::Color32::from_rgb(0x7A, 0xA2, 0xF7)
+    crate::theme::blue()
 }
 fn color_string() -> egui::Color32 {
-    egui::Color32::from_rgb(0x98, 0xC3, 0x79)
+    crate::theme::accent()
 }
 fn color_comment() -> egui::Color32 {
-    egui::Color32::from_rgb(0x7A, 0x85, 0x77)
+    crate::theme::faint()
 }
 fn color_number() -> egui::Color32 {
-    egui::Color32::from_rgb(0xFF, 0x9E, 0x64)
+    crate::theme::warning()
 }
 fn color_normal() -> egui::Color32 {
-    egui::Color32::from_rgb(0xD5, 0xDA, 0xE2)
+    crate::theme::text()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -143,7 +143,7 @@ fn run_button(ui: &mut egui::Ui) -> egui::Response {
             rect,
             6.0,
             if resp.hovered() {
-                egui::Color32::from_rgb(0x25, 0x38, 0x2E)
+                crate::theme::hover()
             } else {
                 crate::theme::tab_active()
             },
@@ -581,7 +581,7 @@ pub struct Editor {
     /// tree, so the shell consumes this to reveal the Workspace panel and
     /// open its inline name field.
     pub want_new_file: bool,
-    /// Set by the empty state's "Open from Workspace": reveal the panel so a
+    /// Set by the empty state's "Open a file": reveal the panel so a
     /// file can be picked. Separate from `want_new_file` because revealing is
     /// all it should do — starting the create flow as well would put a text
     /// field in front of someone who asked to browse.
@@ -811,23 +811,35 @@ impl Editor {
             Cancel,
         }
         let mut choice: Option<Choice> = None;
-        egui::Window::new("unsaved changes")
-            .collapsible(false)
-            .resizable(false)
+        let modal = egui::Modal::new(egui::Id::new("snor_tab_close"))
+            .frame(crate::theme::dialog_frame())
+            .backdrop_color(egui::Color32::from_black_alpha(155))
             .show(ui.ctx(), |ui| {
-                ui.label(format!("{name} has unsaved changes."));
+                ui.set_width(360.0);
+                ui.heading("Save before closing?");
+                ui.label(
+                    egui::RichText::new(format!("{name} has unsaved changes."))
+                        .color(crate::theme::dim_text()),
+                );
+                if let Some(error) = &self.error {
+                    ui.colored_label(crate::theme::danger(), error);
+                }
+                ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    if ui.button("save").clicked() {
+                    if crate::theme::primary_button(ui, "Save file").clicked() {
                         choice = Some(Choice::Save);
                     }
-                    if ui.button("discard").clicked() {
-                        choice = Some(Choice::Discard);
-                    }
-                    if ui.button("cancel").clicked() {
+                    if ui.button("Cancel").clicked() {
                         choice = Some(Choice::Cancel);
+                    }
+                    if crate::theme::danger_button(ui, "Discard").clicked() {
+                        choice = Some(Choice::Discard);
                     }
                 });
             });
+        if modal.should_close() {
+            choice = Some(Choice::Cancel);
+        }
         match choice {
             Some(Choice::Save) => {
                 // `save_active` works off `active`, so point it at the tab being
@@ -885,7 +897,7 @@ impl Editor {
     /// broken editor rather than an idle one, and the gutter's line numbers
     /// especially look like a file that failed to load. What replaces it is a
     /// short invitation with the two things a person actually wants next.
-    fn empty_state(&mut self, ui: &mut egui::Ui, workdir: &std::path::Path) {
+    fn empty_state(&mut self, ui: &mut egui::Ui, _workdir: &std::path::Path) {
         if let Some(err) = &self.error {
             ui.colored_label(crate::theme::danger(), err);
         }
@@ -900,20 +912,12 @@ impl Editor {
                     // needing the content's measured height.
                     ui.add_space((ui.available_height() * 0.3).max(24.0));
 
-                    let (glyph, _) =
-                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                    if ui.is_rect_visible(glyph) {
-                        crate::icons::doc(
-                            &ui.painter_at(glyph),
-                            egui::Rect::from_center_size(glyph.center(), egui::vec2(26.0, 33.0)),
-                            crate::theme::faint(),
-                        );
-                    }
+                    crate::widgets::welcome_emblem(ui);
 
                     ui.add_space(16.0);
                     ui.label(
-                        egui::RichText::new("Nothing open yet")
-                            .size(17.0)
+                        egui::RichText::new("Ready when you are.")
+                            .size(25.0)
                             .family(crate::theme::medium())
                             .color(crate::theme::text()),
                     );
@@ -923,7 +927,7 @@ impl Editor {
                             "Pick a file from the Workspace panel, or start a new one.",
                         )
                         .size(12.5)
-                        .color(crate::theme::dim_text()),
+                        .color(crate::theme::tagline()),
                     );
                     ui.add_space(22.0);
 
@@ -933,7 +937,7 @@ impl Editor {
                     // are not laid out with a nested horizontal layout.
                     let gap = 10.0;
                     let w_new = crate::widgets::prompt_button_width(ui, "New file");
-                    let w_open = crate::widgets::prompt_button_width(ui, "Open from Workspace");
+                    let w_open = crate::widgets::prompt_button_width(ui, "Open a file");
                     let h = crate::widgets::prompt_button_height(ui);
                     let (row, _) = ui.allocate_exact_size(
                         egui::vec2(w_new + gap + w_open, h),
@@ -947,7 +951,7 @@ impl Editor {
                     if crate::widgets::prompt_button_at(ui, new_rect, "New file", true).clicked() {
                         self.want_new_file = true;
                     }
-                    if crate::widgets::prompt_button_at(ui, open_rect, "Open from Workspace", false)
+                    if crate::widgets::prompt_button_at(ui, open_rect, "Open a file", false)
                         .clicked()
                     {
                         self.want_workspace = true;
@@ -964,11 +968,8 @@ impl Editor {
                             .size(11.5)
                             .color(crate::theme::faint()),
                     );
-                    if browse.clicked()
-                        && let Some(path) =
-                            rfd::FileDialog::new().set_directory(workdir).pick_file()
-                    {
-                        self.open_file(path);
+                    if browse.clicked() {
+                        self.want_workspace = true;
                     }
                 });
             });
@@ -1079,8 +1080,8 @@ impl Editor {
                                 } else {
                                     egui::Stroke::NONE
                                 })
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(10, 5))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         tab_badge(ui, &name);
@@ -1113,11 +1114,8 @@ impl Editor {
                             crate::icons::plus(p, r, c)
                         })
                         .clicked()
-                            && let Some(path) =
-                                rfd::FileDialog::new().set_directory(workdir).pick_file()
                         {
-                            self.open_file(path);
-                            tab_switched = true;
+                            self.want_workspace = true;
                         }
                     });
                 });
@@ -1183,7 +1181,7 @@ impl Editor {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.find_query)
                         .id(find_id)
-                        .hint_text("find in file")
+                        .hint_text("Find in file...")
                         .desired_width(220.0),
                 );
                 if resp.changed() {
@@ -1192,10 +1190,10 @@ impl Editor {
                 let n = self.find_hits.len();
                 if n > 0 {
                     ui.label(egui::RichText::new(format!("{}/{}", self.find_pos + 1, n)).small());
-                    if ui.small_button("prev").clicked() {
+                    if ui.small_button("Previous").clicked() {
                         step = -1;
                     }
-                    if ui.small_button("next").clicked() {
+                    if ui.small_button("Next").clicked() {
                         step = 1;
                     }
                 } else {
@@ -1205,7 +1203,7 @@ impl Editor {
                             .color(crate::theme::dim_text()),
                     );
                 }
-                if ui.small_button("x").clicked() {
+                if ui.small_button("Close").clicked() {
                     close_find = true;
                 }
                 let ff = ui.memory(|m| m.has_focus(find_id));
@@ -1256,7 +1254,7 @@ impl Editor {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("save (Ctrl+S)").clicked() {
+                    if ui.small_button("Save  Ctrl+S").clicked() {
                         want_save = true;
                     }
                 });

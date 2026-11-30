@@ -548,8 +548,24 @@ pub fn icon_button(
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
-        if resp.hovered() {
-            painter.rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+        if resp.contains_pointer() || resp.has_focus() {
+            painter.rect_filled(
+                rect,
+                6.0,
+                if resp.is_pointer_button_down_on() {
+                    crate::theme::selection()
+                } else {
+                    crate::theme::hover()
+                },
+            );
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                6.0,
+                Stroke::new(1.0, crate::theme::accent()),
+                StrokeKind::Inside,
+            );
         }
         let color = if resp.hovered() {
             crate::theme::text()
@@ -557,6 +573,10 @@ pub fn icon_button(
             crate::theme::dim_text()
         };
         paint(&painter, rect, color);
+    }
+    if resp.contains_pointer() {
+        ui.ctx()
+            .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(tooltip)
 }

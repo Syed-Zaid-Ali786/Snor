@@ -8,6 +8,7 @@ mod app_icon;
 mod brightness;
 mod dim;
 mod editor;
+mod file_picker;
 mod file_tree;
 mod fonts;
 mod git;

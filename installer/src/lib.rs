@@ -40,3 +40,7 @@ mod icons;
 #[allow(dead_code)]
 #[path = "../../src/theme.rs"]
 mod theme;
+
+#[allow(dead_code)]
+#[path = "../../src/file_picker.rs"]
+mod file_picker;

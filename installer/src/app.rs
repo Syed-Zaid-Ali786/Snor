@@ -97,9 +97,7 @@ impl Launch {
                     Some(sidecar) => match read_sidecar(&sidecar) {
                         Ok(app) => Launch::Install(Bundle {
                             exe: app,
-                            prefix_len: std::fs::metadata(&exe)
-                                .map(|meta| meta.len())
-                                .unwrap_or(0),
+                            prefix_len: std::fs::metadata(&exe).map(|meta| meta.len()).unwrap_or(0),
                         }),
                         Err(message) => Launch::MissingPayload(message),
                     },
@@ -187,6 +185,7 @@ pub struct SetupApp {
     run: Option<Receiver<Msg>>,
     failure: Option<String>,
     installed_exe: Option<PathBuf>,
+    file_picker: Option<crate::file_picker::FilePicker>,
     cleanup_scheduled: bool,
     window_fitted: bool,
 }
@@ -233,9 +232,13 @@ impl SetupApp {
                 Screen::Welcome,
             ),
             Launch::Uninstall(dir) => (Mode::Uninstall, None, dir, None, Screen::Welcome),
-            Launch::MissingPayload(message) => {
-                (Mode::Install, None, PathBuf::new(), Some(message), Screen::Failed)
-            }
+            Launch::MissingPayload(message) => (
+                Mode::Install,
+                None,
+                PathBuf::new(),
+                Some(message),
+                Screen::Failed,
+            ),
         };
         Self {
             mode,
@@ -251,6 +254,7 @@ impl SetupApp {
             run: None,
             failure,
             installed_exe: None,
+            file_picker: None,
             cleanup_scheduled: false,
             window_fitted: false,
         }
@@ -279,7 +283,10 @@ impl SetupApp {
             let viewport = i.viewport();
             (
                 viewport.monitor_size,
-                viewport.inner_rect.or(viewport.outer_rect).map(|r| r.size()),
+                viewport
+                    .inner_rect
+                    .or(viewport.outer_rect)
+                    .map(|r| r.size()),
                 viewport.maximized.unwrap_or(false),
                 viewport.fullscreen.unwrap_or(false),
             )
@@ -322,6 +329,17 @@ impl eframe::App for SetupApp {
             )
             .show(ui, |ui| self.action_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| self.body(ui));
+
+        if let Some(picker) = &mut self.file_picker {
+            match picker.show(ui.ctx()) {
+                crate::file_picker::PickerResult::Picked(path) => {
+                    self.dir = path.display().to_string();
+                    self.file_picker = None;
+                }
+                crate::file_picker::PickerResult::Cancelled => self.file_picker = None,
+                crate::file_picker::PickerResult::Pending => {}
+            }
+        }
 
         // The window's own frame, last and on the foreground layer, exactly as
         // the app draws it: with the OS decorations off, this is the boundary.
@@ -458,14 +476,17 @@ impl SetupApp {
         // Enter activates the primary action on the screens that have one,
         // unless a text field owns the keyboard. Escape closes from anywhere
         // except a running install — there is nothing to cancel into.
+        let modal_open = self.file_picker.is_some();
         let editing = ui.memory(|m| m.focused().is_some());
-        let enter =
-            !editing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let enter = !editing
+            && !modal_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         // Escape is always consumed here, so nothing downstream can act on it as
         // well; what it *means* is `escape_action`'s. Enter above was already
         // guarded this way and Escape was not, so pressing Escape to dismiss a
         // path field closed the whole wizard mid-edit.
-        let pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let pressed = !modal_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if pressed {
             match escape_action(editing, self.screen == Screen::Progress) {
                 EscapeAction::StopEditing => {
@@ -488,8 +509,9 @@ impl SetupApp {
             if self.screen == Screen::Options && ui::ghost_button(ui, "Back").clicked() {
                 self.screen = Screen::Welcome;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match self.screen {
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match self.screen {
                     Screen::Welcome => {
                         let label = if self.mode == Mode::Install {
                             "Continue"
@@ -526,8 +548,8 @@ impl SetupApp {
                             "This only takes a moment — leave this window alone until it finishes.",
                         );
                     }
-                }
-            });
+                },
+            );
         });
     }
 }
@@ -554,18 +576,33 @@ impl SetupApp {
             Mode::Install => {
                 ui::heading(ui, "Welcome to Snor.");
                 ui.add_space(6.0);
-                ui::subtitle(ui, "A lightweight workspace for directing coding agents — a file tree, a highlighted editor and as many real shells as you need, in one calm window.");
+                ui::subtitle(
+                    ui,
+                    "A lightweight workspace for directing coding agents — a file tree, a highlighted editor and as many real shells as you need, in one calm window.",
+                );
                 ui.add_space(16.0);
                 ui::card(ui, |ui| {
-                    ui::bullet(ui, "Installs for you alone — no administrator password is asked for.");
-                    ui::bullet(ui, "Adds a Start Menu shortcut, and a desktop one if you want it.");
-                    ui::bullet(ui, "Uninstalls from Windows Settings, or from its own uninstaller.");
+                    ui::bullet(
+                        ui,
+                        "Installs for you alone — no administrator password is asked for.",
+                    );
+                    ui::bullet(
+                        ui,
+                        "Adds a Start Menu shortcut, and a desktop one if you want it.",
+                    );
+                    ui::bullet(
+                        ui,
+                        "Uninstalls from Windows Settings, or from its own uninstaller.",
+                    );
                 });
             }
             Mode::Uninstall => {
                 ui::heading(ui, "Remove Snor?");
                 ui.add_space(6.0);
-                ui::subtitle(ui, "Snor, its shortcuts and its entry in Windows Settings will be removed.");
+                ui::subtitle(
+                    ui,
+                    "Snor, its shortcuts and its entry in Windows Settings will be removed.",
+                );
                 ui.add_space(16.0);
                 ui::card(ui, |ui| {
                     ui::bullet(ui, "Your settings in %APPDATA%\\Snor are left alone.");
@@ -587,7 +624,10 @@ impl SetupApp {
     fn options(&mut self, ui: &mut egui::Ui) {
         ui::heading(ui, "Where should Snor live?");
         ui.add_space(6.0);
-        ui::subtitle(ui, "Snor installs for you alone, so Windows never asks for a password.");
+        ui::subtitle(
+            ui,
+            "Snor installs for you alone, so Windows never asks for a password.",
+        );
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             let spacing = ui.spacing().item_spacing.x;
@@ -605,18 +645,17 @@ impl SetupApp {
         ui.checkbox(&mut self.start_menu, "Add a Start Menu shortcut");
         ui.checkbox(&mut self.desktop, "Add a desktop shortcut");
         ui.add_space(16.0);
-        ui::caption(ui, "Snor keeps its settings in %APPDATA%\\Snor; uninstalling never touches them, or your projects.");
+        ui::caption(
+            ui,
+            "Snor keeps its settings in %APPDATA%\\Snor; uninstalling never touches them, or your projects.",
+        );
     }
 
     fn browse_for_folder(&mut self) {
-        let current = clean_dir(&self.dir);
-        let mut dialog = rfd::FileDialog::new();
-        if current.is_dir() {
-            dialog = dialog.set_directory(current);
-        }
-        if let Some(chosen) = dialog.pick_folder() {
-            self.dir = chosen.display().to_string();
-        }
+        self.file_picker = Some(crate::file_picker::FilePicker::new(
+            clean_dir(&self.dir),
+            crate::file_picker::PickerKind::Folder,
+        ));
     }
 }
 impl SetupApp {
@@ -654,7 +693,10 @@ impl SetupApp {
                 ui.add_space(16.0);
                 ui.checkbox(&mut self.launch_after, "Open Snor");
                 ui.add_space(12.0);
-                ui::caption(ui, "Close this window whenever you like — nothing is waiting on it.");
+                ui::caption(
+                    ui,
+                    "Close this window whenever you like — nothing is waiting on it.",
+                );
             }
             Mode::Uninstall => {
                 ui::heading(ui, "Snor has been removed.");
@@ -664,7 +706,10 @@ impl SetupApp {
                     "Its shortcuts and its Windows Settings entry are gone; your settings file and your projects were left alone.",
                 );
                 ui.add_space(16.0);
-                ui::caption(ui, "The uninstaller finishes tidying its own folder as this window closes.");
+                ui::caption(
+                    ui,
+                    "The uninstaller finishes tidying its own folder as this window closes.",
+                );
             }
         }
     }
@@ -679,7 +724,11 @@ impl SetupApp {
         );
         ui.add_space(10.0);
         if let Some(message) = &self.failure {
-            ui.label(egui::RichText::new(message).size(13.0).color(theme::danger()));
+            ui.label(
+                egui::RichText::new(message)
+                    .size(13.0)
+                    .color(theme::danger()),
+            );
         }
         ui.add_space(14.0);
         ui::caption(
@@ -843,7 +892,10 @@ mod tests {
         let (size, pos) =
             SetupApp::centred_on_monitor(egui::vec2(0.0, 0.0), egui::vec2(620.0, 460.0));
         assert!(size.x >= 1.0 && size.y >= 1.0, "degenerate size: {size:?}");
-        assert!(pos.x.is_finite() && pos.y.is_finite(), "bad position: {pos:?}");
+        assert!(
+            pos.x.is_finite() && pos.y.is_finite(),
+            "bad position: {pos:?}"
+        );
     }
 
     /// Explorer's "Copy as path" wraps the path in quotes, and pasting that is

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::dim::DimManager;
 use crate::editor::Editor;
+use crate::file_picker::{FilePicker, PickerKind, PickerResult};
 use crate::file_tree::FileTree;
 use crate::git;
 use crate::icons;
@@ -101,54 +102,11 @@ fn resolve_workspace(saved: Option<&std::path::Path>) -> Startup {
     }
 }
 
-// --- Chrome heights ----------------------------------------------------
-//
-// Measured off the reference mock (which renders at 125%) and converted to
-// points: a 57px title bar and a 49px status bar.
-/// Padding above the title bar's row. The row itself is 24pt (the window
-/// controls' hit box sets its height), so the two pads together put the bar at
-/// the reference's 45.6pt.
-const TITLE_PAD: f32 = 9.0;
-/// Padding below the title bar's row.
-///
-/// Deliberately smaller than the pad above. The reference centres its
-/// title-bar content at y=28 of a 57px bar — dead centre — while ours measured
-/// 25.5 of 58, sitting 2pt high. Equal pads cannot fix that: the bar's height
-/// is already right, so the only way to move the row down is to move the split
-/// down with it.
-const TITLE_PAD_BELOW: f32 = 5.0;
-/// Gap between the window controls and the "Stay consistent." mark.
-///
-/// The reference leaves a wide, deliberate stretch of empty bar between the
-/// two: its leaf glyph starts 362px from the right edge and the minimise
-/// control ends at 150, so 212px = 170pt of nothing. Ours had 151px, which
-/// read as the mark being tacked onto the controls rather than parked in the
-/// bar on its own.
-const TITLE_RIGHT_GAP: f32 = 44.8;
-/// Extra inset before the title bar's wordmark.
-///
-/// On top of the panel's 8pt inner margin, taking the wordmark's left edge to
-/// the reference's 22.4pt from the window edge.
-const TITLE_LEFT_PAD: f32 = 13.6;
-/// Diameter of the dot separating "Snor" from its tagline.
-const TITLE_DOT: f32 = 4.0;
-/// Extra space before that dot. The reference's gap from the wordmark to the
-/// dot is 19px = 15.2pt, against 9px after it — so the dot sits closer to the
-/// tagline than to the name.
-const TITLE_DOT_LEAD: f32 = 8.0;
-/// Padding above and below the status bar's row.
-///
-/// The reference's bar is 50px tall — its top rule sits at y=932 with the
-/// window's interior ending at y=981 — which is 40.0pt. The row itself
-/// measures 26.6pt live (the 14pt branch glyph is not the tallest thing in it;
-/// the "show terminal" button is), leaving this split either side.
-const STATUS_PAD: f32 = 6.7;
-/// Gap between the status bar's right-hand readouts.
-///
-/// The reference spreads them much further than egui would: its readouts sit
-/// 29.6–33.6pt apart, measured edge to edge. This is the added space on top of
-/// egui's own 6pt `item_spacing.x`, which already separates the labels.
-const STATUS_GAP: f32 = 24.5;
+// --- Window chrome -----------------------------------------------------
+/// Vertical breathing room around the compact status row.
+const STATUS_PAD: f32 = 3.0;
+/// Space between status readouts.
+const STATUS_GAP: f32 = 12.0;
 /// Width of the frame drawn around the whole client area.
 ///
 /// The reference's is 2px at 125% = 1.6pt. See [`theme::window_edge`] for why
@@ -261,6 +219,7 @@ pub struct SnorApp {
     settings: Settings,
     /// The settings panel is up.
     settings_open: bool,
+    file_picker: Option<FilePicker>,
     /// Something in the panel moved and the file has not caught up yet. Flushed
     /// once the pointer is off whatever was being dragged — see [`SnorApp::ui`].
     settings_dirty: bool,
@@ -329,6 +288,7 @@ impl SnorApp {
             dim,
             settings,
             settings_open: false,
+            file_picker: None,
             settings_dirty: false,
             refit_pending: false,
             settings_error: None,
@@ -383,16 +343,7 @@ impl SnorApp {
     /// "opening a folder" means the same thing everywhere: the tree moves, the
     /// panel appears, and the choice is remembered for next time.
     fn open_folder(&mut self) {
-        // Copied out rather than borrowed through the call: the `FileDialog`
-        // temporary would otherwise live to the end of the `if let` and keep
-        // `&self` borrowed across `set_folder`.
-        let start = self.workdir().to_path_buf();
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_directory(start)
-            .pick_folder()
-        {
-            self.set_folder(dir);
-        }
+        self.file_picker = Some(FilePicker::new(self.workdir(), PickerKind::Folder));
     }
 
     /// Where a shell, a dialog or the Run button starts: the folder when there
@@ -415,7 +366,9 @@ impl SnorApp {
     /// One `PathBuf` clone per action, and one per frame for the two panes that
     /// always draw — nothing next to the copy a single pty spawn costs.
     fn workdir(&self) -> PathBuf {
-        self.folder.clone().unwrap_or_else(|| self.start_cwd.clone())
+        self.folder
+            .clone()
+            .unwrap_or_else(|| self.start_cwd.clone())
     }
 
     /// Where Run should run. See [`command_dir`] for the order and the why.
@@ -455,7 +408,8 @@ impl SnorApp {
             && !self.allow_close
             && self.editor.has_unsaved()
         {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_confirm = true;
         }
         if !self.quit_confirm {
@@ -464,36 +418,37 @@ impl SnorApp {
         let names = self.editor.unsaved_names();
         let mut quit = false;
         let mut stay = false;
-        egui::Window::new("unsaved changes")
-            .collapsible(false)
-            .resizable(false)
+        let modal = egui::Modal::new(egui::Id::new("snor_quit_confirm"))
+            .frame(theme::dialog_frame())
+            .backdrop_color(egui::Color32::from_black_alpha(155))
             .show(ui.ctx(), |ui| {
-                ui.label("These files have unsaved changes:");
-                for name in &names {
-                    ui.label(
-                        egui::RichText::new(name)
-                            .small()
-                            .color(theme::dim_text()),
-                    );
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("discard and quit").clicked() {
-                        quit = true;
-                    }
-                    if ui.button("cancel").clicked() {
-                        stay = true;
-                    }
-                });
-                // Saving from inside this box would need a per-tab save path the
-                // editor already owns; pointing at it is honest, and the box is
-                // one keystroke from being gone.
+                ui.set_width(380.0);
+                ui.heading("Keep your work?");
                 ui.label(
-                    egui::RichText::new("Ctrl+S in the editor saves each tab")
-                        .small()
-                        .color(theme::faint()),
+                    egui::RichText::new("These files still have unsaved changes.")
+                        .color(theme::dim_text()),
                 );
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for name in &names {
+                            ui.label(egui::RichText::new(name).color(theme::text_strong()));
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Return to the editor and use Ctrl+S to save each file.")
+                        .small()
+                        .color(theme::dim_text()),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    stay = theme::primary_button(ui, "Keep editing").clicked();
+                    quit = theme::danger_button(ui, "Discard and quit").clicked();
+                });
             });
+        stay |= modal.should_close();
         if quit {
             self.quit_confirm = false;
             self.allow_close = true;
@@ -603,143 +558,81 @@ impl SnorApp {
         let shells: Vec<ShellKind> = self.terminal.installed_shells().to_vec();
         let mut changed = false;
         let mut open = true;
-        // White title: a plain string would render in the theme's dark default
-        // label ink and vanish against the green bar (see `theme::apply_dark`).
-        egui::Window::new(egui::RichText::new("Settings").color(egui::Color32::WHITE))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .open(&mut open)
+        let modal = egui::Modal::new(egui::Id::new("snor_settings"))
+            .frame(theme::dialog_frame())
+            .backdrop_color(egui::Color32::from_black_alpha(155))
             .show(ui.ctx(), |ui| {
-                let hint = |ui: &mut egui::Ui, text: &str| {
-                    ui.label(egui::RichText::new(text).small().color(theme::dim_text()));
-                };
-
-                // Plain labels would render in the theme's dark default ink and
-                // vanish on the dark fill, so every row label carries `theme::text()`.
-                let row = |text: &str| egui::RichText::new(text).color(theme::text());
-                ui.label(egui::RichText::new("Terminal").size(12.5).color(theme::accent()));
+                ui.set_width(450.0);
                 ui.horizontal(|ui| {
-                    ui.label(row("shell"));
-                    let current = self.settings.shell;
-                    egui::ComboBox::from_id_salt("snor_settings_shell")
-                        .selected_text(current.label())
-                        .show_ui(ui, |ui| {
-                            // The installed shells, plus whatever the file
-                            // already names. A shell chosen on another machine
-                            // has to stay selectable rather than silently
-                            // reverting because it is not installed here.
-                            let mut shown = shells.clone();
-                            if !shown.contains(&current) {
-                                shown.push(current);
-                            }
-                            for shell in shown {
-                                if ui.selectable_label(shell == current, shell.label()).clicked() {
-                                    self.settings.shell = shell;
-                                    // Pushed straight at the terminal, like the
-                                    // font slider: the terminal is the truth
-                                    // `settings_changed` reads back.
-                                    self.terminal.set_shell(shell);
-                                    changed = true;
-                                }
-                            }
-                        });
+                    ui.vertical(|ui| {
+                        ui.heading("Make room for focus");
+                        ui.label(egui::RichText::new("Settings apply as you go.").color(theme::dim_text()));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::icon_button(ui, 28.0, "Close settings", icons::close_x).clicked() { open = false; }
+                    });
                 });
-                let font = ui.add(
-                    egui::Slider::new(
-                        &mut self.settings.terminal_font,
-                        crate::settings::TERMINAL_FONT_MIN..=crate::settings::TERMINAL_FONT_MAX,
-                    )
-                    .text(row("font size")),
-                );
-                if font.changed() {
-                    // Straight at the terminal too, so the grid redraws while
-                    // the slider is still moving. `settings_changed` reads this
-                    // value back out of the terminal afterwards.
-                    self.terminal.set_font_size(self.settings.terminal_font);
-                    changed = true;
-                }
-                changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut self.settings.scrollback,
-                            crate::settings::SCROLLBACK_MIN..=crate::settings::SCROLLBACK_MAX,
-                        )
-                        .text(row("scrollback rows")),
-                    )
-                    .changed();
-                hint(
-                    ui,
-                    &if self.terminal.session_count() == 0 {
-                        "scrollback applies to the next shell.".to_string()
-                    } else {
-                        format!(
-                            "scrollback applies to the next shell — the {} already open keep the history they were built with.",
-                            self.terminal.session_count()
-                        )
-                    },
-                );
-
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Editor").size(12.5).color(theme::accent()));
-                changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut self.settings.editor_font,
-                            crate::settings::EDITOR_FONT_MIN..=crate::settings::EDITOR_FONT_MAX,
-                        )
-                        .text(row("font size")),
-                    )
-                    .changed();
-
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Explorer").size(12.5).color(theme::accent()));
-                changed |= ui
-                    .checkbox(&mut self.settings.show_hidden, "show hidden files")
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut self.settings.follow_terminal,
-                        "follow the focused terminal's folder",
-                    )
-                    .changed();
-
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Window").size(12.5).color(theme::accent()));
-                changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut self.settings.ui_scale,
-                            crate::settings::UI_SCALE_MIN..=crate::settings::UI_SCALE_MAX,
-                        )
-                        .text(row("ui scale")),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut self.settings.dim_level, 1..=100).text(row("dim level")))
-                    .changed();
-                hint(ui, "Dim Mode dims to this percent (Ctrl+Shift+D).");
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(Settings::path().display().to_string())
-                        .small()
-                        .color(theme::faint()),
-                );
-                if let Some(note) = &self.settings_notice {
-                    // `danger()` is wrong here: the app is working, it is doing
-                    // something other than what the file asked for. The palette
-                    // has no warning tone, so the notice is drawn in the tagline
-                    // ink — quieter than an error without pretending to be a
-                    // heading.
-                    ui.label(egui::RichText::new(note).small().color(theme::tagline()));
-                }
-                if let Some(err) = &self.settings_error {
-                    ui.label(egui::RichText::new(err).small().color(theme::danger()));
-                }
+                ui.add_space(14.0);
+                egui::ScrollArea::vertical().id_salt("snor_settings_scroll")
+                    .max_height((ui.ctx().content_rect().height() - 200.0).max(200.0))
+                    .show(ui, |ui| {
+                        theme::settings_card(ui, "Terminal", "Your shell, your pace.", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Default shell");
+                                let current = self.settings.shell;
+                                egui::ComboBox::from_id_salt("snor_settings_shell")
+                                    .selected_text(current.label()).show_ui(ui, |ui| {
+                                        let mut shown = shells.clone();
+                                        if !shown.contains(&current) { shown.push(current); }
+                                        for shell in shown {
+                                            if ui.selectable_label(shell == current, shell.label()).clicked() {
+                                                self.settings.shell = shell;
+                                                self.terminal.set_shell(shell);
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            if ui.add(egui::Slider::new(&mut self.settings.terminal_font,
+                                crate::settings::TERMINAL_FONT_MIN..=crate::settings::TERMINAL_FONT_MAX)
+                                .text("Font size").suffix(" pt")).changed() {
+                                self.terminal.set_font_size(self.settings.terminal_font);
+                                changed = true;
+                            }
+                            changed |= ui.add(egui::Slider::new(&mut self.settings.scrollback,
+                                crate::settings::SCROLLBACK_MIN..=crate::settings::SCROLLBACK_MAX)
+                                .text("History rows")).changed();
+                            ui.label(egui::RichText::new(format!("History depth applies to new shells. {} open sessions keep their history.", self.terminal.session_count()))
+                                .small().color(theme::dim_text()));
+                        });
+                        theme::settings_card(ui, "Editor", "A little more space to think.", |ui| {
+                            changed |= ui.add(egui::Slider::new(&mut self.settings.editor_font,
+                                crate::settings::EDITOR_FONT_MIN..=crate::settings::EDITOR_FONT_MAX)
+                                .text("Font size").suffix(" pt")).changed();
+                        });
+                        theme::settings_card(ui, "Workspace", "Keep the project you need in view.", |ui| {
+                            changed |= ui.checkbox(&mut self.settings.show_hidden, "Show hidden files").changed();
+                            changed |= ui.checkbox(&mut self.settings.follow_terminal, "Follow the focused terminal's folder").changed();
+                        });
+                        theme::settings_card(ui, "Comfort", "Adjust your space for the way you work.", |ui| {
+                            changed |= ui.add(egui::Slider::new(&mut self.settings.ui_scale,
+                                crate::settings::UI_SCALE_MIN..=crate::settings::UI_SCALE_MAX)
+                                .text("Interface scale").suffix("×")).changed();
+                            changed |= ui.add(egui::Slider::new(&mut self.settings.dim_level, 1..=100)
+                                .text("Dim brightness").suffix("%")).changed();
+                            ui.label(egui::RichText::new("Toggle Dim Mode with Ctrl+Shift+D.").small().color(theme::dim_text()));
+                        });
+                        ui.add(egui::Label::new(egui::RichText::new(Settings::path().display().to_string())
+                            .small().color(theme::faint())).wrap());
+                        if let Some(note) = &self.settings_notice {
+                            ui.colored_label(theme::warning(), note);
+                        }
+                        if let Some(err) = &self.settings_error {
+                            ui.colored_label(theme::danger(), err);
+                        }
+                    });
             });
-        if !open {
+        if !open || modal.should_close() {
             self.settings_open = false;
         }
         if changed {
@@ -749,12 +642,13 @@ impl SnorApp {
 
     fn title_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("snor_top")
-            .frame(egui::Frame::side_top_panel(ui.style()).fill(theme::surface_title()))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::surface_title())
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
             .show(ui, |ui| {
-                // Drag-to-move, registered *first* so the controls added below win
-                // the hit test where they overlap it: egui resolves a press to the
-                // most recently registered widget under the pointer, and a drag
-                // band registered last would swallow every click on "close".
+                // Controls register after the drag band so they win hit testing.
                 let drag = ui.interact(
                     ui.max_rect(),
                     egui::Id::new("snor_title_drag"),
@@ -763,73 +657,70 @@ impl SnorApp {
                 if drag.dragged() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                // Double-click the bar to toggle maximise, as every desktop does.
                 if drag.double_clicked() {
-                    let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                    let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                     ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
                 }
-
-                // The reference's title bar is 45.6pt tall with its row centred;
-                // the text row itself only comes to ~20pt.
-                ui.add_space(TITLE_PAD);
                 ui.horizontal(|ui| {
-                    // The reference insets its wordmark 28px = 22.4pt from the
-                    // window's left edge; the panel's own 8pt inner margin only
-                    // gets us to 8.8pt, which left the bar looking like the name
-                    // had been shoved into the corner.
-                    ui.add_space(TITLE_LEFT_PAD);
-                    // No explorer toggle up here. The reference opens straight on
-                    // "Snor" with nothing beside it, and a folder glyph sitting on
-                    // the product name reads as a logo — which is exactly what the
-                    // mock's wordmark is not. Ctrl+B still toggles the panel.
-                    // 18.8 rather than 18: the reference's wordmark inks 47px wide
-                    // against our 45 at 18pt.
+                    let (mark, _) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                    ui.painter().rect_filled(mark, 9.0, theme::selection());
+                    icons::leaf(&ui.painter_at(mark), mark.shrink(6.0), theme::accent());
                     ui.label(
                         egui::RichText::new("Snor")
-                            .size(18.8)
+                            .size(20.0)
                             .family(theme::medium())
-                            .color(theme::accent()),
+                            .color(theme::text_bright()),
                     );
-                    // The reference separates the product name from its tagline
-                    // with a raised dot, not a plus. Drawn rather than typed: the
-                    // mock's dot is a solid 4pt disc, and the bullet glyph at any
-                    // sensible text size comes out 2.4pt — half the size — while
-                    // also moving if the UI font changes.
-                    ui.add_space(TITLE_DOT_LEAD);
-                    let (dot, _) = ui.allocate_exact_size(
-                        egui::vec2(TITLE_DOT, TITLE_DOT),
-                        egui::Sense::hover(),
-                    );
-                    if ui.is_rect_visible(dot) {
-                        ui.painter()
-                            .circle_filled(dot.center(), TITLE_DOT * 0.5, theme::faint());
+                    ui.add_space(12.0);
+                    let project = self
+                        .folder
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Open a workspace".into());
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(project)
+                                    .size(12.0)
+                                    .color(theme::dim_text()),
+                            )
+                            .fill(theme::surface_recessed())
+                            .stroke(egui::Stroke::new(1.0, theme::hairline()))
+                            .corner_radius(8),
+                        )
+                        .on_hover_text("Choose a project folder")
+                        .clicked()
+                    {
+                        self.open_folder();
                     }
-                    ui.label(
-                        egui::RichText::new("Calm tools for focused minds.")
-                            .size(11.5)
-                            .color(theme::tagline()),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         Self::window_controls(ui);
-                        ui.add_space(TITLE_RIGHT_GAP);
-
-                        // Right-to-left: the label goes in first so the leaf ends
-                        // up on its *left*, matching the reference's leaf-then-text
-                        // reading order.
-                        ui.label(
-                            egui::RichText::new("Stay consistent.")
-                                .size(12.5)
-                                .color(theme::dim_text()),
-                        );
-                        let (slot, _) =
-                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        if ui.is_rect_visible(slot) {
-                            icons::leaf(&ui.painter_at(slot), slot, theme::accent());
+                        ui.add_space(20.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if self.flow {
+                                        "Flow mode"
+                                    } else {
+                                        "Editor mode"
+                                    })
+                                    .size(12.0)
+                                    .color(theme::accent()),
+                                )
+                                .fill(theme::tab_active())
+                                .stroke(egui::Stroke::new(1.0, theme::pane_edge()))
+                                .corner_radius(8),
+                            )
+                            .on_hover_text("Switch layout (Ctrl+Shift+F)")
+                            .clicked()
+                        {
+                            self.toggle_flow();
                         }
                     });
                 });
-                ui.add_space(TITLE_PAD_BELOW);
             });
     }
 
@@ -1270,20 +1161,12 @@ impl SnorApp {
                     // needing the content's measured height.
                     ui.add_space((ui.available_height() * 0.3).max(24.0));
 
-                    let (glyph, _) =
-                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                    if ui.is_rect_visible(glyph) {
-                        crate::icons::folder_open(
-                            &ui.painter_at(glyph),
-                            egui::Rect::from_center_size(glyph.center(), egui::vec2(30.0, 26.0)),
-                            theme::faint(),
-                        );
-                    }
+                    crate::widgets::welcome_emblem(ui);
 
                     ui.add_space(16.0);
                     ui.label(
-                        egui::RichText::new("Open a folder")
-                            .size(17.0)
+                        egui::RichText::new("A little space to do great work.")
+                            .size(25.0)
                             .family(theme::medium())
                             .color(theme::text()),
                     );
@@ -1310,8 +1193,7 @@ impl SnorApp {
                         None => {
                             ui.label(
                                 egui::RichText::new(
-                                    "Pick the project you want to work in. Snor will open the same \
-                                     one next time.",
+                                    "Open a project, settle in, and make something.",
                                 )
                                 .size(12.5)
                                 .color(theme::dim_text()),
@@ -1321,8 +1203,8 @@ impl SnorApp {
                     ui.add_space(22.0);
 
                     let gap = 10.0;
-                    let w_folder = crate::widgets::prompt_button_width(ui, "Open Folder…");
-                    let w_file = crate::widgets::prompt_button_width(ui, "Open a file instead…");
+                    let w_folder = crate::widgets::prompt_button_width(ui, "Open folder");
+                    let w_file = crate::widgets::prompt_button_width(ui, "Browse files");
                     let h = crate::widgets::prompt_button_height(ui);
                     let (row, _) = ui.allocate_exact_size(
                         egui::vec2(w_folder + gap + w_file, h),
@@ -1333,25 +1215,24 @@ impl SnorApp {
                         egui::pos2(row.min.x + w_folder + gap, row.min.y),
                         egui::vec2(w_file, h),
                     );
-                    if crate::widgets::prompt_button_at(ui, folder_rect, "Open Folder…", true)
+                    if crate::widgets::prompt_button_at(ui, folder_rect, "Open folder", true)
                         .clicked()
                     {
                         self.open_folder();
                     }
-                    if crate::widgets::prompt_button_at(ui, file_rect, "Open a file instead…", false)
-                        .clicked()
+                    if crate::widgets::prompt_button_at(
+                        ui,
+                        file_rect,
+                        "Browse files",
+                        false,
+                    )
+                    .clicked()
                     {
                         // A file is not a folder, and pretending otherwise would be
                         // worse than saying so: the file opens, the tree stays
                         // empty and nothing is remembered — so the next launch
                         // asks again, which is the truth.
-                        let start = self.workdir().to_path_buf();
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_directory(start)
-                            .pick_file()
-                        {
-                            self.editor.open_file(path);
-                        }
+                        self.file_picker = Some(FilePicker::new(self.workdir(), PickerKind::File));
                     }
                 });
             });
@@ -1660,6 +1541,7 @@ impl eframe::App for SnorApp {
         }
         if std::mem::take(&mut self.editor.want_workspace) {
             self.show_explorer = true;
+            self.file_picker = Some(FilePicker::new(self.workdir(), PickerKind::File));
         }
         // "Open terminal here" from a folder's context menu. Handled up here
         // with the other polls so the shell exists by the time the terminal is
@@ -1938,6 +1820,21 @@ impl eframe::App for SnorApp {
 
         // Above every panel, below the window's own edge and the dim badge.
         self.settings_window(ui);
+        if let Some(picker) = &mut self.file_picker {
+            let kind = picker.kind;
+            match picker.show(ui.ctx()) {
+                PickerResult::Picked(path) => {
+                    self.file_picker = None;
+                    if kind == PickerKind::Folder {
+                        self.set_folder(path);
+                    } else {
+                        self.editor.open_file(path);
+                    }
+                }
+                PickerResult::Cancelled => self.file_picker = None,
+                PickerResult::Pending => {}
+            }
+        }
 
         // Write the file once the hand is off the control. A write per frame of
         // a drag would be sixty files a second for a value the user has not
@@ -2045,10 +1942,7 @@ mod tests {
     #[test]
     fn a_folder_that_is_still_there_is_reopened() {
         let dir = temp_dir("resolve-present");
-        assert_eq!(
-            resolve_workspace(Some(&dir)),
-            Startup::Folder(dir.clone())
-        );
+        assert_eq!(resolve_workspace(Some(&dir)), Startup::Folder(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2092,7 +1986,10 @@ mod tests {
             pos.y + size.y
         );
         assert!(pos.x >= 0.0 && pos.y >= 0.0, "must not start off-screen");
-        assert!(pos.x + size.x <= monitor.x, "must not run off the right edge");
+        assert!(
+            pos.x + size.x <= monitor.x,
+            "must not run off the right edge"
+        );
     }
 
     #[test]
@@ -2117,7 +2014,10 @@ mod tests {
             let (size, pos) = fit_to_monitor(egui::vec2(mx, my), egui::vec2(1280.0, 800.0));
             assert!(size.x >= 0.0 && size.y >= 0.0, "negative size at {mx}x{my}");
             assert!(size.y <= MIN_USABLE_H.max(my - TASKBAR_RESERVE));
-            assert!(pos.x.is_finite() && pos.y.is_finite(), "non-finite at {mx}x{my}");
+            assert!(
+                pos.x.is_finite() && pos.y.is_finite(),
+                "non-finite at {mx}x{my}"
+            );
         }
     }
 

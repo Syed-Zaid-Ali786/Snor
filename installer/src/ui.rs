@@ -8,11 +8,6 @@ use eframe::egui::{self, Color32, FontId, Rect, Response, RichText, Sense, Ui, v
 
 use crate::theme;
 
-/// The progress bar's empty track: `theme`'s `extreme_bg_color`, the tone the
-/// app gives empty text fields. Not exposed as a `theme` function because
-/// nothing else paints with it.
-const TRACK: Color32 = Color32::from_rgb(0x0F, 0x16, 0x15);
-
 /// Primary action: the accent fill with the badge ink knocked out of it —
 /// `on_accent` on `accent` is the same pair the app's tab badges use, which is
 /// what makes this read as Snor's own button rather than a general one.
@@ -37,7 +32,7 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
         };
         let pos = rect.center() - galley.size() * 0.5;
         let painter = ui.painter();
-        painter.rect_filled(rect, 4.0, fill);
+        painter.rect_filled(rect, 8.0, fill);
         painter.galley(pos, galley, theme::on_accent());
     }
     if resp.contains_pointer() {
@@ -61,7 +56,7 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::NONE
         .fill(theme::surface_recessed())
         .stroke(egui::Stroke::new(1.0, theme::hairline()))
-        .corner_radius(6.0)
+        .corner_radius(12.0)
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(width);
@@ -92,7 +87,8 @@ pub fn bullet(ui: &mut Ui, text: &str) {
     ui.horizontal(|ui| {
         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
         if ui.is_rect_visible(dot) {
-            ui.painter().circle_filled(dot.center(), 2.0, theme::accent());
+            ui.painter()
+                .circle_filled(dot.center(), 2.0, theme::accent());
         }
         ui.label(RichText::new(text).size(13.0).color(theme::dim_text()));
     });
@@ -141,7 +137,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, TRACK);
+    painter.rect_filled(rect, 3.0, theme::surface_recessed());
     let width = rect.width() * fraction.clamp(0.0, 1.0);
     if width > 0.5 {
         painter.rect_filled(

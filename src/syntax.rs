@@ -34,17 +34,16 @@ const NAMES: &[&str] = &[
 ];
 
 fn color_for(name: &str) -> (egui::Color32, bool) {
-    let c = |r, g, b| egui::Color32::from_rgb(r, g, b);
     match name {
-        "keyword" => (c(0x7A, 0xA2, 0xF7), false),
-        "string" | "string.special" => (c(0x98, 0xC3, 0x79), false),
-        "comment" => (c(0x7A, 0x85, 0x77), true),
-        "number" | "constant" | "constant.builtin" => (c(0xFF, 0x9E, 0x64), false),
-        "function" | "function.builtin" | "constructor" => (c(0xE5, 0xC0, 0x7B), false),
-        "type" | "type.builtin" | "module" | "tag" => (c(0xC6, 0x78, 0xDD), false),
-        "attribute" => (c(0xC6, 0x78, 0xDD), false),
-        "operator" => (c(0x89, 0xDC, 0xFF), false),
-        _ => (c(0xD5, 0xDA, 0xE2), false),
+        "keyword" => (crate::theme::blue(), false),
+        "string" | "string.special" => (crate::theme::accent(), false),
+        "comment" => (crate::theme::faint(), true),
+        "number" | "constant" | "constant.builtin" => (crate::theme::warning(), false),
+        "function" | "function.builtin" | "constructor" => (crate::theme::warning(), false),
+        "type" | "type.builtin" | "module" | "tag" => (crate::theme::lavender(), false),
+        "attribute" => (crate::theme::lavender(), false),
+        "operator" => (crate::theme::blue(), false),
+        _ => (crate::theme::text(), false),
     }
 }
 
@@ -134,7 +133,7 @@ pub fn ts_job(text: &str, lang: &str, font_size: f32) -> Option<egui::text::Layo
             let mono = egui::FontId::monospace(font_size);
             let mut job = LayoutJob::default();
             let mut stack: Vec<(egui::Color32, bool)> = Vec::new();
-            let normal = (egui::Color32::from_rgb(0xD5, 0xDA, 0xE2), false);
+            let normal = (crate::theme::text(), false);
             for event in highlights {
                 match event.ok()? {
                     HighlightEvent::Source { start, end } => {

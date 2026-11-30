@@ -349,7 +349,6 @@ impl Selection {
             (self.head, self.anchor)
         }
     }
-
 }
 
 /// The copied form of a selection: one line per selected row, trailing blanks
@@ -722,7 +721,7 @@ fn vt_color(c: vt100::Color, is_bg: bool) -> eframe::egui::Color32 {
             if is_bg {
                 C::TRANSPARENT
             } else {
-                C::from_rgb(0xD5, 0xDA, 0xE2)
+                crate::theme::text()
             }
         }
         vt100::Color::Rgb(r, g, b) => C::from_rgb(r, g, b),
@@ -760,10 +759,8 @@ fn vt_color(c: vt100::Color, is_bg: bool) -> eframe::egui::Color32 {
 }
 
 /// Background of the block cursor, and the ink inside it.
-const CURSOR_BG: eframe::egui::Color32 =
-    eframe::egui::Color32::from_rgb(0xBC, 0xDF, 0x9C);
-const CURSOR_FG: eframe::egui::Color32 =
-    eframe::egui::Color32::from_rgb(0x10, 0x12, 0x17);
+const CURSOR_BG: eframe::egui::Color32 = crate::theme::ACCENT;
+const CURSOR_FG: eframe::egui::Color32 = crate::theme::ON_ACCENT;
 /// Selection tint. Translucent on purpose: the shell's own colours have to
 /// stay readable through a selection, or reading output means deselecting first.
 ///
@@ -771,15 +768,14 @@ const CURSOR_FG: eframe::egui::Color32 =
 /// `const fn` in egui 0.36, and hand-premultiplying these into constants would
 /// trade a readable colour for a mystery one.
 fn selection_bg() -> eframe::egui::Color32 {
-    eframe::egui::Color32::from_rgba_unmultiplied(0xBC, 0xDF, 0x9C, 0x50)
+    crate::theme::accent().linear_multiply(0.28)
 }
 /// Current find hit. Much stronger than the selection tint, because this one has
 /// to be findable at a glance across a screen of coloured output.
 fn search_bg() -> eframe::egui::Color32 {
-    eframe::egui::Color32::from_rgba_unmultiplied(0xE5, 0xC0, 0x7B, 0xC0)
+    crate::theme::warning().linear_multiply(0.8)
 }
-const SEARCH_FG: eframe::egui::Color32 =
-    eframe::egui::Color32::from_rgb(0x10, 0x12, 0x17);
+const SEARCH_FG: eframe::egui::Color32 = crate::theme::ON_ACCENT;
 
 /// How [`term_job`] should mark the grid up beyond what the shell itself said.
 #[derive(Clone, Copy)]
@@ -1412,8 +1408,12 @@ impl Terminal {
         self.notice = None;
         let id = self.next_session_id;
         self.next_session_id += 1;
-        self.sessions
-            .push(Session::new(self.next_free_title(), id, self.shell, self.scrollback));
+        self.sessions.push(Session::new(
+            self.next_free_title(),
+            id,
+            self.shell,
+            self.scrollback,
+        ));
         self.active_tab = self.sessions.len() - 1;
         self.active = true;
         self.collapsed = false;
@@ -1951,7 +1951,11 @@ impl Terminal {
         //
         // `label()` rather than `title` because a renamed tab draws its own
         // name; `title` stays the auto-numbered one for uniqueness checks.
-        let labels: Vec<String> = self.sessions.iter().map(|s| s.label().to_string()).collect();
+        let labels: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|s| s.label().to_string())
+            .collect();
         // Bell/title flags and ids, so the strip can mark attention and a
         // right-click can name a shell without holding a borrow of the list.
         let attention: Vec<bool> = self.sessions.iter().map(|s| s.attention).collect();
@@ -2025,8 +2029,11 @@ impl Terminal {
                                                 eframe::egui::Sense::hover(),
                                             );
                                             if ui.is_rect_visible(dot) {
-                                                ui.painter_at(dot)
-                                                    .circle_filled(dot.center(), 3.0, accent);
+                                                ui.painter_at(dot).circle_filled(
+                                                    dot.center(),
+                                                    3.0,
+                                                    accent,
+                                                );
                                             }
                                         }
                                         let text = eframe::egui::RichText::new(label)
@@ -2050,8 +2057,8 @@ impl Terminal {
                                         } else {
                                             dirs.get(idx).cloned().unwrap_or_default()
                                         };
-                                        let resp =
-                                            crate::widgets::clickable_label(ui, text).on_hover_text(hint);
+                                        let resp = crate::widgets::clickable_label(ui, text)
+                                            .on_hover_text(hint);
                                         // Rename and close, on the tab itself. The
                                         // close cross is 16pt and sits inside a
                                         // pill that scrolls; a right-click does
@@ -2264,7 +2271,9 @@ impl Terminal {
                                         .color(crate::theme::faint()),
                                 );
                                 for shell in shells.iter().copied() {
-                                    if ui.selectable_label(shell == chosen, shell.label()).clicked()
+                                    if ui
+                                        .selectable_label(shell == chosen, shell.label())
+                                        .clicked()
                                     {
                                         pick_shell = Some(shell);
                                         ui.close();
@@ -2367,7 +2376,8 @@ impl Terminal {
                 }
             }
             WheelIntent::MouseWheel(by) => {
-                let at = ui.input(|i| i.pointer.hover_pos())
+                let at = ui
+                    .input(|i| i.pointer.hover_pos())
                     .map(|pos| cell_at_pos(grid_rect.min, cell, pos));
                 let modifiers = ui.input(|i| i.modifiers);
                 if let Some(at) = at
@@ -2460,9 +2470,7 @@ impl Terminal {
             self.active = true;
         }
         let dragging = drag_from.is_some() || drag_to.is_some() || drag_done;
-        if dragging
-            && let Some(session) = self.session_mut()
-        {
+        if dragging && let Some(session) = self.session_mut() {
             if let Some(start) = drag_from {
                 session.selection = Some(Selection::new(start));
             } else if let Some(head) = drag_to
@@ -2628,7 +2636,11 @@ impl Terminal {
                     close = true;
                 }
                 if ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)) {
-                    step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                    step = if ui.input(|i| i.modifiers.shift) {
+                        -1
+                    } else {
+                        1
+                    };
                 }
             }
         });
@@ -2652,39 +2664,46 @@ impl Terminal {
         let focus = std::mem::take(&mut self.rename_focus);
         let mut apply = false;
         let mut cancel = false;
-        eframe::egui::Window::new("rename terminal")
-            .collapsible(false)
-            .resizable(false)
+        let modal = eframe::egui::Modal::new(eframe::egui::Id::new("snor_rename_terminal"))
+            .frame(crate::theme::dialog_frame())
+            .backdrop_color(eframe::egui::Color32::from_black_alpha(155))
             .show(ui.ctx(), |ui| {
-                if focus {
-                    ui.memory_mut(|m| m.request_focus(field));
-                }
+                ui.set_width(340.0);
+                ui.heading("Name this terminal");
+                ui.label(
+                    eframe::egui::RichText::new("A name that helps you find your place.")
+                        .color(crate::theme::dim_text()),
+                );
+                ui.add_space(12.0);
                 let resp = ui.add(
                     eframe::egui::TextEdit::singleline(&mut name)
                         .id(field)
-                        .desired_width(220.0)
-                        .hint_text("tab name"),
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Terminal name")
+                        .margin(eframe::egui::vec2(10.0, 8.0)),
                 );
+                if focus {
+                    resp.request_focus();
+                }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)) {
                     apply = true;
                 }
-                if ui.input(|i| i.key_pressed(eframe::egui::Key::Escape)) {
-                    cancel = true;
-                }
+                ui.label(
+                    eframe::egui::RichText::new("Leave blank to restore the automatic name.")
+                        .small()
+                        .color(crate::theme::dim_text()),
+                );
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if ui.button("rename").clicked() {
+                    if crate::theme::primary_button(ui, "Save name").clicked() {
                         apply = true;
                     }
-                    if ui.button("cancel").clicked() {
+                    if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
                 });
-                ui.label(
-                    eframe::egui::RichText::new("an empty name restores the automatic one")
-                        .small()
-                        .color(crate::theme::faint()),
-                );
             });
+        cancel |= modal.should_close();
         if cancel {
             self.renaming = None;
         } else if apply {
@@ -2719,6 +2738,11 @@ impl Terminal {
     /// never leak between shells or into the editor.
     fn forward_events(&mut self, ui: &mut eframe::egui::Ui, target: Option<u64>) {
         use eframe::egui::{Event, Key};
+        // A modal also owns input when no text field inside it has focus.
+        if ui.memory(|m| m.top_modal_layer().is_some()) {
+            self.active = false;
+            return;
+        }
         let events = ui.input(|i| i.events.clone());
         let pointer_busy = ui.input(|i| i.pointer.any_click());
         let focused_none = ui.memory(|m| m.focused().is_none());
@@ -2832,10 +2856,7 @@ impl Terminal {
                         // `events` is our snapshot from before consuming the
                         // copy shortcut, so explicitly keep this key out of the
                         // pty event path as well.
-                        if copied_key
-                            && *key == Key::C
-                            && (modifiers.ctrl || modifiers.command)
-                        {
+                        if copied_key && *key == Key::C && (modifiers.ctrl || modifiers.command) {
                             continue;
                         }
                         // Never steal editor save / find, and never steal Dim
@@ -3723,10 +3744,8 @@ impl<'a> FlowView<'a> {
                 // four agents without being cycled through to find out which one
                 // is waiting.
                 if attention {
-                    let dot = eframe::egui::pos2(
-                        rect.right() - 12.0,
-                        rect.top() + PANE_HEADER_H * 0.5,
-                    );
+                    let dot =
+                        eframe::egui::pos2(rect.right() - 12.0, rect.top() + PANE_HEADER_H * 0.5);
                     let p = ui.painter_at(eframe::egui::Rect::from_center_size(
                         dot,
                         eframe::egui::vec2(9.0, 9.0),
@@ -3742,9 +3761,9 @@ impl<'a> FlowView<'a> {
                 if let Some(title) = title.as_deref() {
                     let max_w = (rect.width() - 76.0).max(24.0);
                     let text = crate::icons::truncate(ui.painter(), title, font.clone(), max_w);
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(text, font.clone(), crate::theme::dim_text());
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(text, font.clone(), crate::theme::dim_text());
                     let y = rect.top() + (PANE_HEADER_H - galley.size().y) * 0.5;
                     ui.painter().galley(
                         eframe::egui::pos2(rect.left() + 10.0, y),
@@ -3805,7 +3824,8 @@ impl<'a> FlowView<'a> {
                         }
                     }
                     WheelIntent::MouseWheel(by) => {
-                        let at = ui.input(|i| i.pointer.hover_pos())
+                        let at = ui
+                            .input(|i| i.pointer.hover_pos())
                             .map(|pos| cell_at_pos(grid_rect.min, cell, pos));
                         let modifiers = ui.input(|i| i.modifiers);
                         if let Some(at) = at
@@ -3888,9 +3908,7 @@ impl<'a> FlowView<'a> {
                 // keeps its own and the tint comes from the same place in both
                 // layouts.
                 let dragging = drag_from.is_some() || drag_to.is_some() || drag_done;
-                if dragging
-                    && let Some(session) = self.sessions.iter_mut().find(|s| s.id == id)
-                {
+                if dragging && let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
                     if let Some(start) = drag_from {
                         session.selection = Some(Selection::new(start));
                     } else if let Some(head) = drag_to
@@ -3940,9 +3958,9 @@ impl Drop for Terminal {
 #[cfg(test)]
 mod tests {
     use super::{
-        FIND_CAP, NOTIF_TAIL_MAX, Notifications, Selection, Session, ShellKind, Terminal,
-        cell_at_pos, find_hits, same_dir, PANE_ACTIVE_SECS, flow_shape, installed_from,
-        scan_notifications, selection_text, shell_title, short_idle, term_size_for_pixels,
+        FIND_CAP, NOTIF_TAIL_MAX, Notifications, PANE_ACTIVE_SECS, Selection, Session, ShellKind,
+        Terminal, cell_at_pos, find_hits, flow_shape, installed_from, same_dir, scan_notifications,
+        selection_text, shell_title, short_idle, term_size_for_pixels,
     };
     use eframe::egui::{Key, Modifiers};
 
@@ -4249,7 +4267,8 @@ mod tests {
         if text.contains("no tasks") || text.contains("no running") {
             return false;
         }
-        text.split_whitespace().any(|field| field == pid.to_string())
+        text.split_whitespace()
+            .any(|field| field == pid.to_string())
     }
 
     /// `shutdown` must release every handle to the shell and say it is no longer
@@ -4451,12 +4470,7 @@ mod tests {
         sm(&mut t).scroll_by(7);
         let viewed = s(&t).scroll;
 
-        let hits = find_hits(
-            sm(&mut t).parser.screen_mut(),
-            "needle",
-            viewed,
-            FIND_CAP,
-        );
+        let hits = find_hits(sm(&mut t).parser.screen_mut(), "needle", viewed, FIND_CAP);
         assert_eq!(hits.len(), 1, "one match in the whole history");
         assert!(
             hits[0].offset > 0,
@@ -4468,13 +4482,7 @@ mod tests {
             "searching must not move the view it was asked about"
         );
         assert_eq!(
-            find_hits(
-                sm(&mut t).parser.screen_mut(),
-                "NEEDLE",
-                viewed,
-                FIND_CAP
-            )
-            .len(),
+            find_hits(sm(&mut t).parser.screen_mut(), "NEEDLE", viewed, FIND_CAP).len(),
             1,
             "case-insensitive"
         );
@@ -4746,9 +4754,12 @@ mod tests {
                 t.poll();
             }
             assert_eq!(
-                s(&t).cwd, dir,
+                s(&t).cwd,
+                dir,
                 "{shell:?}: {:?}: {:?}: {}",
-                s(&t).error, s(&t).last_title, s(&t).parser.screen().contents()
+                s(&t).error,
+                s(&t).last_title,
+                s(&t).parser.screen().contents()
             );
         }
         // ConPTY teardown can release the shell's cwd handle after Drop.
@@ -4801,7 +4812,10 @@ mod tests {
         let path = dir.to_string_lossy().to_string();
 
         let shells = installed_from(&path, None);
-        assert!(shells.contains(&ShellKind::PowerShell), "ships with Windows");
+        assert!(
+            shells.contains(&ShellKind::PowerShell),
+            "ships with Windows"
+        );
         assert!(shells.contains(&ShellKind::Pwsh));
         assert!(shells.contains(&ShellKind::GitBash));
         assert!(!shells.contains(&ShellKind::Wsl), "not installed here");
@@ -5385,7 +5399,10 @@ mod tests {
         );
 
         let (_, cols_padded) = term_size_for_pixels(padded.width(), 400.0, cell);
-        assert_eq!(cols_padded, 98, "the side air must cost the shell its columns");
+        assert_eq!(
+            cols_padded, 98,
+            "the side air must cost the shell its columns"
+        );
         assert!(cols_padded < cols);
     }
 

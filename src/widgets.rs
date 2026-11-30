@@ -115,16 +115,16 @@ pub fn prompt_button_at(
                 crate::theme::accent()
             }
         } else if resp.hovered() {
-            egui::Color32::from_rgb(0x25, 0x38, 0x2E)
+            crate::theme::hover()
         } else {
             crate::theme::tab_active()
         };
-        painter.rect_filled(rect, 7.0, fill);
+        painter.rect_filled(rect, 9.0, fill);
         if !primary {
             painter.rect_stroke(
                 rect,
-                7.0,
-                egui::Stroke::new(1.0, crate::theme::hairline()),
+                9.0,
+                egui::Stroke::new(1.0, crate::theme::pane_edge()),
                 egui::StrokeKind::Middle,
             );
         }
@@ -135,7 +135,33 @@ pub fn prompt_button_at(
         );
         painter.galley(rect.center() - galley.size() * 0.5, galley, color);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            11.0,
+            egui::Stroke::new(1.0, crate::theme::accent()),
+            egui::StrokeKind::Outside,
+        );
+    }
+    if resp.contains_pointer() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// The same quiet emblem welcomes both an empty editor and a new workspace.
+pub fn welcome_emblem(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter_at(rect);
+        p.circle_filled(rect.center(), 30.0, crate::theme::tab_active());
+        p.circle_stroke(
+            rect.center(),
+            30.0,
+            egui::Stroke::new(1.0, crate::theme::pane_edge()),
+        );
+        crate::icons::leaf(&p, rect.shrink(17.0), crate::theme::accent());
+    }
 }
 
 #[cfg(test)]
@@ -215,10 +241,7 @@ mod tests {
     /// or no press.
     #[test]
     fn clickable_label_keeps_the_hand_through_a_long_press() {
-        let icon = cursor_while_held(
-            |ui| clickable_label(ui, egui::RichText::new("tab")),
-            2.0,
-        );
+        let icon = cursor_while_held(|ui| clickable_label(ui, egui::RichText::new("tab")), 2.0);
         assert_eq!(
             icon,
             egui::CursorIcon::PointingHand,

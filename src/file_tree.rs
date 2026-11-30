@@ -112,81 +112,58 @@ enum InlineOutcome {
     Open,
     /// Enter, or the commit button.
     Commit,
-    /// Escape, the cancel button, or focus leaving the row.
+    /// Escape or the cancel button.
     Cancel,
 }
 
-/// A one-line name field with its commit/cancel buttons.
-///
-/// Focus is the whole reason this is a function rather than six lines inline.
-/// The field is opened by a button elsewhere in the panel, and egui's
-/// `text_edit_singleline` does not take focus on its own — so the row used to
-/// appear with nothing focused, `lost_focus()` could never fire, and clicking
-/// away left it sitting there until the user found "cancel". Asking for focus
-/// once (not every frame, which would make it impossible to give away) fixes
-/// both halves.
+/// A full-width name field with a separate action row, sized for the sidebar.
 fn inline_name_field(
     ui: &mut egui::Ui,
     value: &mut String,
     focus_pending: &mut bool,
     commit_label: &str,
+    error: &mut Option<String>,
 ) -> InlineOutcome {
+    let resp = ui.add_sized(
+        [ui.available_width(), 30.0],
+        egui::TextEdit::singleline(value)
+            .hint_text("Enter a name")
+            .margin(egui::vec2(8.0, 6.0)),
+    );
+    if std::mem::take(focus_pending) {
+        resp.request_focus();
+    }
+    if resp.changed() {
+        *error = None;
+    }
+    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if let Some(message) = error.as_ref() {
+        ui.colored_label(theme::danger(), message);
+    }
+    ui.add_space(4.0);
     let mut commit = false;
     let mut cancel = false;
-    let mut lost = false;
-
-    let rect = ui
-        .horizontal(|ui| {
-            // Right-to-left so the buttons claim their width *first* and the
-            // field is sized against what is left. Laid out the other way the
-            // field asks for `spacing().text_edit_width` (280pt) against a
-            // ~244pt panel, takes every point of it, and pushes both buttons
-            // past the panel's edge where they are clipped away entirely.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("cancel").clicked() {
-                    cancel = true;
-                }
-                if ui.small_button(commit_label).clicked() {
-                    commit = true;
-                }
-                let resp = ui.text_edit_singleline(value);
-                if std::mem::take(focus_pending) {
-                    resp.request_focus();
-                }
-                if resp.lost_focus() {
-                    lost = true;
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        commit = true;
-                    }
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
-            });
-        })
-        .response
-        .rect;
-
-    if commit {
-        return InlineOutcome::Commit;
+    ui.horizontal(|ui| {
+        commit = ui
+            .add_enabled(
+                !value.trim().is_empty(),
+                egui::Button::new(egui::RichText::new(commit_label).color(theme::on_accent()))
+                    .fill(theme::accent())
+                    .min_size(egui::vec2(76.0, 28.0)),
+            )
+            .clicked();
+        cancel = ui
+            .add(egui::Button::new("Cancel").min_size(egui::vec2(64.0, 28.0)))
+            .clicked();
+    });
+    if cancel || escape {
+        InlineOutcome::Cancel
+    } else if commit || enter {
+        InlineOutcome::Commit
+    } else {
+        InlineOutcome::Open
     }
-    if cancel {
-        return InlineOutcome::Cancel;
-    }
-    if lost {
-        // Focus went elsewhere — but a press on this row's *own* buttons also
-        // steals focus, and a button only reports `clicked()` on release. So
-        // the pointer still being over the row has to count as "not yet gone",
-        // otherwise the row would be torn down before the button ever fired.
-        let over_row = ui
-            .ctx()
-            .input(|i| i.pointer.latest_pos())
-            .is_some_and(|p| rect.expand(2.0).contains(p));
-        if !over_row {
-            return InlineOutcome::Cancel;
-        }
-    }
-    InlineOutcome::Open
 }
 
 /// Left edge of a node's chevron slot, relative to the row's left edge.
@@ -341,12 +318,8 @@ pub struct FileTree {
     create_mode: Option<CreateMode>,
     create_parent: PathBuf,
     create_name: String,
-    /// Ask the create/rename field for focus on its first frame.
-    ///
-    /// One-shot on purpose: the inline row is opened by a button, and a text
-    /// edit that is never focused reports `lost_focus()` never, so clicking
-    /// away could not close it. Requesting focus every frame would instead
-    /// make it impossible to *give* focus away, which is the same bug.
+    /// Focus the name field once when opened; requesting it every frame
+    /// would prevent keyboard navigation to the action buttons.
     inline_focus_pending: bool,
     rename_target: Option<PathBuf>,
     rename_buf: String,
@@ -549,6 +522,7 @@ impl FileTree {
     }
 
     fn begin_create(&mut self, parent: PathBuf, mode: CreateMode) {
+        self.cancel_naming();
         self.create_parent = parent;
         self.create_mode = Some(mode);
         self.create_name.clear();
@@ -556,7 +530,17 @@ impl FileTree {
         self.error = None;
     }
 
+    fn cancel_naming(&mut self) {
+        self.create_mode = None;
+        self.create_name.clear();
+        self.rename_target = None;
+        self.rename_buf.clear();
+        self.inline_focus_pending = false;
+        self.error = None;
+    }
+
     fn begin_rename(&mut self, path: PathBuf) {
+        self.cancel_naming();
         self.rename_buf = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -569,12 +553,12 @@ impl FileTree {
     fn do_create(&mut self) {
         let name = self.create_name.trim().to_string();
         if name.is_empty() || name.contains(['/', '\\']) {
-            self.error = Some("invalid name".to_string());
+            self.error = Some("Enter a name without path separators.".to_string());
             return;
         }
         let target = self.create_parent.join(&name);
         if target.exists() {
-            self.error = Some("already exists".to_string());
+            self.error = Some("That name already exists. Choose another.".to_string());
             return;
         }
         let res = match self.create_mode {
@@ -607,7 +591,7 @@ impl FileTree {
         };
         let new_name = self.rename_buf.trim().to_string();
         if new_name.is_empty() || new_name.contains(['/', '\\']) {
-            self.error = Some("invalid name".to_string());
+            self.error = Some("Enter a name without path separators.".to_string());
             return;
         }
         let new_path = match old.parent() {
@@ -615,7 +599,7 @@ impl FileTree {
             None => return,
         };
         if new_path.exists() {
-            self.error = Some("already exists".to_string());
+            self.error = Some("That name already exists. Choose another.".to_string());
             return;
         }
         match std::fs::rename(&old, &new_path) {
@@ -719,8 +703,7 @@ impl FileTree {
                         row.bottom() + PILL_BLEED,
                     ),
                 );
-                ui.painter()
-                    .rect_filled(pill, 5.0, egui::Color32::from_rgb(0x19, 0x21, 0x1F));
+                ui.painter().rect_filled(pill, 5.0, theme::tab_active());
             }
             icons::chevron(
                 &painter,
@@ -792,8 +775,7 @@ impl FileTree {
                     // would cut off the bleed above and below.
                     ui.painter().rect_filled(pill, 5.0, theme::tab_active());
                 } else if resp.hovered() {
-                    ui.painter()
-                        .rect_filled(pill, 5.0, egui::Color32::from_rgb(0x19, 0x21, 0x1F));
+                    ui.painter().rect_filled(pill, 5.0, theme::tab_active());
                 }
                 // The reference's tree is pale warm line art. The glyph ink
                 // does *not* change with selection — only the badge's fill
@@ -1015,48 +997,66 @@ impl FileTree {
             });
         });
 
-        if let Some(mode) = self.create_mode {
-            ui.separator();
-            ui.label(format!(
-                "new {} in {}",
-                if mode == CreateMode::Dir {
-                    "folder"
-                } else {
-                    "file"
-                },
-                self.create_parent.display()
-            ));
-            match inline_name_field(
-                ui,
-                &mut self.create_name,
-                &mut self.inline_focus_pending,
-                "create",
-            ) {
-                InlineOutcome::Commit => self.do_create(),
-                InlineOutcome::Cancel => {
-                    self.create_mode = None;
-                    self.create_name.clear();
-                }
-                InlineOutcome::Open => {}
-            }
-        }
-
-        if self.rename_target.is_some() {
-            ui.separator();
-            ui.label("rename to:");
-            match inline_name_field(
-                ui,
-                &mut self.rename_buf,
-                &mut self.inline_focus_pending,
-                "apply",
-            ) {
+        if self.create_mode.is_some() || self.rename_target.is_some() {
+            ui.add_space(6.0);
+            let title = match self.create_mode {
+                Some(CreateMode::Dir) => "New folder",
+                Some(CreateMode::File) => "New file",
+                None => "Rename",
+            };
+            let parent = self
+                .rename_target
+                .as_ref()
+                .and_then(|p| p.parent())
+                .unwrap_or(&self.create_parent);
+            let location = parent
+                .file_name()
+                .unwrap_or(parent.as_os_str())
+                .to_string_lossy();
+            let mut outcome = InlineOutcome::Open;
+            egui::Frame::new()
+                .fill(theme::surface_recessed())
+                .stroke(egui::Stroke::new(1.0, theme::hairline()))
+                .corner_radius(7.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(title)
+                            .family(theme::medium())
+                            .size(13.0)
+                            .color(theme::text()),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("In {location}"))
+                                .size(11.0)
+                                .color(theme::dim_text()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(parent.display().to_string());
+                    ui.add_space(6.0);
+                    let creating = self.create_mode.is_some();
+                    outcome = inline_name_field(
+                        ui,
+                        if creating {
+                            &mut self.create_name
+                        } else {
+                            &mut self.rename_buf
+                        },
+                        &mut self.inline_focus_pending,
+                        if creating { "Create" } else { "Rename" },
+                        &mut self.error,
+                    );
+                });
+            match outcome {
+                InlineOutcome::Commit if self.create_mode.is_some() => self.do_create(),
                 InlineOutcome::Commit => self.do_rename(),
-                InlineOutcome::Cancel => self.rename_target = None,
+                InlineOutcome::Cancel => self.cancel_naming(),
                 InlineOutcome::Open => {}
             }
-        }
-
-        if let Some(err) = &self.error {
+        } else if let Some(err) = &self.error {
             ui.colored_label(theme::danger(), err);
         }
 
@@ -1095,20 +1095,43 @@ impl FileTree {
 
         // Delete confirm modal
         if let Some(target) = self.delete_target.clone() {
-            egui::Window::new("confirm delete")
-                .collapsible(false)
-                .resizable(false)
+            let modal = egui::Modal::new(egui::Id::new("snor_delete_confirm"))
+                .frame(theme::dialog_frame())
+                .backdrop_color(egui::Color32::from_black_alpha(155))
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!("delete {}?", target.display()));
+                    ui.set_width(380.0);
+                    ui.heading(if target.is_dir() {
+                        "Delete this folder?"
+                    } else {
+                        "Delete this file?"
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(target.display().to_string())
+                                .color(theme::text_strong()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "This permanently removes it from disk. This cannot be undone.",
+                        )
+                        .color(theme::dim_text()),
+                    );
+                    ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        if ui.button("delete").clicked() {
-                            self.do_delete();
-                        }
-                        if ui.button("cancel").clicked() {
+                        if ui.button("Cancel").clicked() {
                             self.delete_target = None;
+                        }
+                        if theme::danger_button(ui, "Delete permanently").clicked() {
+                            self.do_delete();
                         }
                     });
                 });
+            if modal.should_close() {
+                self.delete_target = None;
+            }
         }
     }
 }
@@ -1285,6 +1308,29 @@ mod tests {
         assert!(!tree.is_expanded(&inner), "folder did not close");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_a_duplicate_name_clears_the_error_and_both_forms() {
+        let dir = std::env::temp_dir().join("snor_cancel_duplicate_name");
+        std::fs::create_dir_all(dir.join("existing")).unwrap();
+        let mut tree = FileTree::new(dir.clone());
+        tree.begin_create(dir.clone(), CreateMode::Dir);
+        tree.create_name = "existing".into();
+        tree.do_create();
+        assert!(tree.error.is_some());
+        tree.cancel_naming();
+        assert!(tree.error.is_none());
+        assert!(tree.create_mode.is_none());
+        assert!(tree.create_name.is_empty());
+        tree.begin_rename(dir.join("existing"));
+        tree.error = Some("already exists".into());
+        tree.cancel_naming();
+        assert!(tree.error.is_none());
+        assert!(tree.rename_target.is_none());
+        assert!(tree.rename_buf.is_empty());
+        assert!(dir.join("existing").is_dir());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A file name is one path segment.
