@@ -778,7 +778,7 @@ are the app's own prompt buttons, lifted from the editor's empty state into
 
 ## Tests
 
-- `cargo test` must stay green (127 tests): editor roundtrip, find, unicode
+- `cargo test` must stay green (148 tests): editor roundtrip, find, unicode
   highlight, key mapping, query responder, file listing, both focus-mechanism
   tests,  the six terminal-tab tests (`tabs_spawn_and_switch`,
   `closing_the_last_tab_hides_the_panel_and_reveal_restores_it`,

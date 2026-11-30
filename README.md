@@ -13,8 +13,8 @@ it — roughly a sixth of the ~980 MB mainstream editors can idle at.
 > extras like Dim Mode talk to Windows (WMI) directly. Portability comes
 > later; honesty first.
 
-> **Official site:** [snor.is-a.dev](https://snor.is-a.dev/) — downloads
-> (portable + installer), docs, and the story behind Snor.
+> **Download:** [GitHub Releases](https://github.com/Syed-Zaid-Ali786/Snor/releases/latest)
+> — a one-file installer (`SnorSetup.exe`) and a portable zip.
 
 ## Why Snor?
 
@@ -114,7 +114,13 @@ Dim Mode — backlight at 10%, overlay card and status-bar moon showing:
 
 ## Quickstart
 
-Prerequisites: Windows 10/11 and a stable Rust toolchain
+**Install:** grab `SnorSetup.exe` from
+[Releases](https://github.com/Syed-Zaid-Ali786/Snor/releases/latest) and run it.
+The install is per-user, so it needs no elevation, adds a Start Menu shortcut,
+and registers in Settings > Apps for clean removal. A portable zip is published
+beside it if you would rather not install.
+
+**Build from source:** Windows 10/11 and a stable Rust toolchain
 ([rustup](https://rustup.rs)).
 
 ```powershell
@@ -227,7 +233,7 @@ PRs welcome. The rules are short:
 
 - One logical change per commit, `fix:` / `feat:` prefixes.
 - `cargo clippy --all-targets -- -D warnings` clean and `cargo test` green —
-  CI enforces both, and the bar is 117 passing tests.
+  CI enforces both, and the bar is 148 passing tests.
 - Keep it lean: no git integration, no telemetry, no emojis in code, commits,
   or docs.
 - GUI behavior can't be verified headlessly — rebuild, relaunch, confirm by
